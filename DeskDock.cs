@@ -81,6 +81,7 @@ namespace DeskDock
         public static bool StartMenu;
         public static int DockMode = 1;
         public static bool ShowStatus = true;
+        public static int Hotkey = 0;
 
         private static string FilePath { get { return System.IO.Path.Combine(Native.DataDir, "settings.txt"); } }
 
@@ -96,6 +97,7 @@ namespace DeskDock
                     if (kv.Length == 2 && kv[0].Trim() == "startmenu") StartMenu = kv[1].Trim() == "1";
                     if (kv.Length == 2 && kv[0].Trim() == "dockmode") { int m; if (int.TryParse(kv[1].Trim(), out m) && m >= 0 && m <= 2) DockMode = m; }
                     if (kv.Length == 2 && kv[0].Trim() == "status") ShowStatus = kv[1].Trim() == "1";
+                    if (kv.Length == 2 && kv[0].Trim() == "hotkey") { int hk; if (int.TryParse(kv[1].Trim(), out hk) && hk >= 0 && hk < 7) Hotkey = hk; }
                 }
             }
             catch { }
@@ -103,7 +105,7 @@ namespace DeskDock
 
         public static void Save()
         {
-            try { File.WriteAllLines(FilePath, new string[] { "startmenu=" + (StartMenu ? "1" : "0"), "dockmode=" + DockMode, "status=" + (ShowStatus ? "1" : "0") }); }
+            try { File.WriteAllLines(FilePath, new string[] { "startmenu=" + (StartMenu ? "1" : "0"), "dockmode=" + DockMode, "status=" + (ShowStatus ? "1" : "0"), "hotkey=" + Hotkey }); }
             catch { }
         }
     }
@@ -732,6 +734,97 @@ namespace DeskDock
             _appBar = false;
         }
 
+        // ---- 商店类应用（设置、计算器等）：按 AppUserModelID 取系统里登记的图标 ----
+        [DllImport("shell32.dll")] private static extern int SHGetPropertyStoreForWindow(IntPtr hwnd, ref Guid riid, out IPropertyStore ps);
+        [DllImport("shell32.dll", CharSet = CharSet.Unicode)] private static extern int SHParseDisplayName(string name, IntPtr bc, out IntPtr pidl, uint attrs, out uint outAttrs);
+        [DllImport("shell32.dll", EntryPoint = "SHGetFileInfoW")] private static extern IntPtr SHGetFileInfoPidl(IntPtr pidl, uint attr, ref SHFILEINFO psfi, uint cb, uint flags);
+        [DllImport("ole32.dll")] private static extern int PropVariantClear(ref PROPVARIANT pv);
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct PROPERTYKEY { public Guid fmtid; public uint pid; }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct PROPVARIANT { public ushort vt; public ushort r1; public ushort r2; public ushort r3; public IntPtr p; public IntPtr p2; }
+
+        [ComImport, Guid("886D8EEB-8CF2-4446-8D02-CDBA1DBDCF99"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        private interface IPropertyStore
+        {
+            [PreserveSig] int GetCount(out uint count);
+            [PreserveSig] int GetAt(uint index, out PROPERTYKEY key);
+            [PreserveSig] int GetValue(ref PROPERTYKEY key, out PROPVARIANT value);
+            [PreserveSig] int SetValue(ref PROPERTYKEY key, ref PROPVARIANT value);
+            [PreserveSig] int Commit();
+        }
+
+        public static string WindowAumid(IntPtr hwnd)
+        {
+            try
+            {
+                Guid iid = new Guid("886D8EEB-8CF2-4446-8D02-CDBA1DBDCF99");
+                IPropertyStore ps;
+                if (SHGetPropertyStoreForWindow(hwnd, ref iid, out ps) != 0 || ps == null) return null;
+                PROPERTYKEY key = new PROPERTYKEY();
+                key.fmtid = new Guid("9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3");
+                key.pid = 5;
+                PROPVARIANT pv;
+                if (ps.GetValue(ref key, out pv) != 0) return null;
+                string r = null;
+                if (pv.vt == 31 && pv.p != IntPtr.Zero) r = Marshal.PtrToStringUni(pv.p);
+                PropVariantClear(ref pv);
+                return r;
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        public static Bitmap AppsFolderIcon(string aumid, int size)
+        {
+            IntPtr pidl = IntPtr.Zero;
+            try
+            {
+                uint at;
+                if (SHParseDisplayName("shell:AppsFolder\\" + aumid, IntPtr.Zero, out pidl, 0, out at) != 0 || pidl == IntPtr.Zero) return null;
+                SHFILEINFO info = new SHFILEINFO();
+                IntPtr r = SHGetFileInfoPidl(pidl, 0, ref info, (uint)Marshal.SizeOf(info), SHGFI_SYSICONINDEX | 0x8);
+                if (r == IntPtr.Zero) return null;
+                Guid iid = new Guid("46EB5926-582E-4017-9FDF-E8998DAA0950");
+                IImageList list;
+                if (SHGetImageList(4, ref iid, out list) != 0 || list == null) return null;
+                IntPtr h = IntPtr.Zero;
+                list.GetIcon(info.iIcon, 1, ref h);
+                if (h == IntPtr.Zero) return null;
+                try
+                {
+                    using (Icon icon = Icon.FromHandle(h))
+                    using (Bitmap raw = icon.ToBitmap())
+                    {
+                        Bitmap bmp = new Bitmap(size, size, PixelFormat.Format32bppPArgb);
+                        using (Graphics g = Graphics.FromImage(bmp))
+                        {
+                            g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                            g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+                            g.DrawImage(raw, new Rectangle(0, 0, size, size));
+                        }
+                        return bmp;
+                    }
+                }
+                finally
+                {
+                    DestroyIcon(h);
+                }
+            }
+            catch
+            {
+                return null;
+            }
+            finally
+            {
+                if (pidl != IntPtr.Zero) Marshal.FreeCoTaskMem(pidl);
+            }
+        }
+
         public static bool TrayRect(out Rectangle r)
         {
             r = Rectangle.Empty;
@@ -1064,7 +1157,13 @@ namespace DeskDock
         private float _vol = -1f;
         private int _statusW;
         private bool _summoned;
+        private bool _forceHide;
         private long _summonTime;
+        private int _hotIdx = -1;
+        private readonly Dictionary<long, Bitmap> _hostIcons = new Dictionary<long, Bitmap>();
+        private static readonly string[] HotNames = { "Ctrl+Alt+`", "Ctrl+Alt+Q", "Ctrl+Alt+G", "Ctrl+Alt+E", "Alt+Shift+D", "Ctrl+Alt+Home", "Ctrl+Shift+Space" };
+        private static readonly uint[] HotMods = { 3, 3, 3, 3, 5, 3, 6 };
+        private static readonly uint[] HotKeys = { 0xC0, 0x51, 0x47, 0x45, 0x44, 0x24, 0x20 };
 
         private int R(float v) { return (int)Math.Round(v * _s); }
 
@@ -1123,7 +1222,27 @@ namespace DeskDock
         protected override void OnHandleCreated(EventArgs e)
         {
             base.OnHandleCreated(e);
-            Native.RegisterHotKey(Handle, HotId, 0x3, (uint)Keys.D);
+            InitHot();
+        }
+
+        private bool RegisterHot(int idx)
+        {
+            Native.UnregisterHotKey(Handle, HotId);
+            if (Native.RegisterHotKey(Handle, HotId, HotMods[idx], HotKeys[idx]))
+            {
+                _hotIdx = idx;
+                return true;
+            }
+            _hotIdx = -1;
+            return false;
+        }
+
+        // 先试设置里选的组合键，被占用就依次往后找第一个能用的
+        private void InitHot()
+        {
+            if (RegisterHot(Settings.Hotkey)) return;
+            for (int k = 0; k < HotNames.Length; k++)
+                if (k != Settings.Hotkey && RegisterHot(k)) return;
         }
 
         protected override void WndProc(ref Message m)
@@ -1244,7 +1363,7 @@ namespace DeskDock
                 it.IsExtra = true;
                 it.App = a;
                 it.Label = a.Label;
-                it.Icon = a.Exe != null ? Native.CachedIcon(a.Exe, _iconPx) : Native.WindowIcon(a.Wins[0].H, _iconPx);
+                it.Icon = a.Exe != null ? Native.CachedIcon(a.Exe, _iconPx) : HostIcon(a.Wins[0].H);
                 _items.Add(it);
             }
             if (Settings.ShowStatus)
@@ -1254,6 +1373,19 @@ namespace DeskDock
                 st.Label = "";
                 _items.Add(st);
             }
+        }
+
+        private Bitmap HostIcon(IntPtr h)
+        {
+            long k = h.ToInt64();
+            Bitmap b;
+            if (_hostIcons.TryGetValue(k, out b)) return b;
+            if (_hostIcons.Count > 60) _hostIcons.Clear();
+            string aumid = Native.WindowAumid(h);
+            b = aumid != null ? Native.AppsFolderIcon(aumid, _iconPx) : null;
+            if (b == null) b = Native.WindowIcon(h, _iconPx);
+            _hostIcons[k] = b;
+            return b;
         }
 
         private void ForceRebuild()
@@ -1688,6 +1820,7 @@ namespace DeskDock
                 else if (now - _summonTime > 2500) _summoned = false;
             }
 
+            if (_forceHide && c.Y >= screen.Bottom - 2) _forceHide = false;
             bool keep;
             if (mode == 0)
             {
@@ -1708,6 +1841,7 @@ namespace DeskDock
                     else if (!Overlaps()) keep = true;
                 }
             }
+            if (_forceHide && !interacting) keep = false;
             if (keep) _hideSince = 0;
             else if (_hideSince == 0) _hideSince = now;
             float target = (!keep && now - _hideSince > 450) ? 1f : 0f;
@@ -1726,17 +1860,21 @@ namespace DeskDock
 
         private void Summon()
         {
+            _forceHide = false;
             _summoned = true;
             _summonTime = _clock.ElapsedMilliseconds;
             _hideSince = 0;
             _dirty = true;
         }
 
+        // 快捷键和托盘图标：程序坞在眼前就收起，不在就呼出（始终显示模式下不动）
         private void ToggleSummon()
         {
-            if (Settings.DockMode == 2 && _summoned && _slide < 0.5f)
+            if (Settings.DockMode == 0) return;
+            if (_slide < 0.5f)
             {
                 _summoned = false;
+                _forceHide = true;
                 _hideSince = _clock.ElapsedMilliseconds - 1000;
             }
             else
@@ -2505,11 +2643,31 @@ namespace DeskDock
                 mi.Click += delegate { SetMode(mode); };
                 modeMenu.DropDownItems.Add(mi);
             }
-            modeMenu.DropDownItems.Add(new ToolStripSeparator());
-            ToolStripMenuItem hint = new ToolStripMenuItem("呼出：Ctrl+Alt+D、托盘图标或底部小条");
-            hint.Enabled = false;
-            modeMenu.DropDownItems.Add(hint);
             m.Items.Add(modeMenu);
+
+            ToolStripMenuItem hotMenu = new ToolStripMenuItem("呼出/收起快捷键：" + (_hotIdx >= 0 ? HotNames[_hotIdx] : "未设置"));
+            for (int k = 0; k < HotNames.Length; k++)
+            {
+                int hk = k;
+                ToolStripMenuItem hi = new ToolStripMenuItem(HotNames[k]);
+                hi.Checked = _hotIdx == k;
+                hi.Click += delegate
+                {
+                    int old = _hotIdx;
+                    if (RegisterHot(hk)) { Settings.Hotkey = hk; Settings.Save(); }
+                    else
+                    {
+                        if (old >= 0) RegisterHot(old);
+                        MessageBox.Show(HotNames[hk] + " 已被其他程序占用，请换一个。", "快捷键");
+                    }
+                };
+                hotMenu.DropDownItems.Add(hi);
+            }
+            hotMenu.DropDownItems.Add(new ToolStripSeparator());
+            ToolStripMenuItem hotHint = new ToolStripMenuItem("也可以点系统托盘里的 DeskDock 图标，或底部小条");
+            hotHint.Enabled = false;
+            hotMenu.DropDownItems.Add(hotHint);
+            m.Items.Add(hotMenu);
 
             ToolStripMenuItem status = new ToolStripMenuItem("显示状态区（时间、网络、音量、电池、输入法）");
             status.Checked = Settings.ShowStatus;
