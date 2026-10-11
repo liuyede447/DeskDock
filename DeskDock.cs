@@ -78,6 +78,7 @@ namespace DeskDock
     internal static class Settings
     {
         public static bool StartMenu;
+        public static bool AutoHideDock = true;
 
         private static string FilePath { get { return System.IO.Path.Combine(Native.DataDir, "settings.txt"); } }
 
@@ -91,6 +92,7 @@ namespace DeskDock
                 {
                     string[] kv = lines[i].Split('=');
                     if (kv.Length == 2 && kv[0].Trim() == "startmenu") StartMenu = kv[1].Trim() == "1";
+                    if (kv.Length == 2 && kv[0].Trim() == "autohide") AutoHideDock = kv[1].Trim() == "1";
                 }
             }
             catch { }
@@ -98,7 +100,7 @@ namespace DeskDock
 
         public static void Save()
         {
-            try { File.WriteAllLines(FilePath, new string[] { "startmenu=" + (StartMenu ? "1" : "0") }); }
+            try { File.WriteAllLines(FilePath, new string[] { "startmenu=" + (StartMenu ? "1" : "0"), "autohide=" + (AutoHideDock ? "1" : "0") }); }
             catch { }
         }
     }
@@ -428,6 +430,154 @@ namespace DeskDock
             }
         }
 
+        // ---- 正在运行的窗口 ----
+        public delegate bool EnumProc(IntPtr h, IntPtr l);
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct RECT { public int Left; public int Top; public int Right; public int Bottom; }
+
+        [DllImport("user32.dll")] private static extern bool EnumWindows(EnumProc cb, IntPtr l);
+        [DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr h);
+        [DllImport("user32.dll")] private static extern bool IsIconic(IntPtr h);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetWindowText(IntPtr h, StringBuilder sb, int max);
+        [DllImport("user32.dll")] private static extern int GetWindowTextLength(IntPtr h);
+        [DllImport("user32.dll", EntryPoint = "GetWindowLongW")] private static extern int GetWindowLong(IntPtr h, int idx);
+        [DllImport("user32.dll")] private static extern IntPtr GetWindow(IntPtr h, uint cmd);
+        [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetClassName(IntPtr h, StringBuilder sb, int max);
+        [DllImport("user32.dll")] private static extern bool GetWindowRect(IntPtr h, out RECT r);
+        [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+        [DllImport("user32.dll")] private static extern bool SetForegroundWindow(IntPtr h);
+        [DllImport("user32.dll")] private static extern bool PostMessage(IntPtr h, uint msg, IntPtr w, IntPtr l);
+        [DllImport("user32.dll")] private static extern bool AttachThreadInput(uint a, uint b, bool attach);
+        [DllImport("user32.dll")] private static extern IntPtr SendMessageTimeout(IntPtr h, uint msg, IntPtr w, IntPtr l, uint flags, uint timeout, out IntPtr result);
+        [DllImport("user32.dll", EntryPoint = "GetClassLongPtrW")] private static extern IntPtr GetClassLongPtr(IntPtr h, int idx);
+        [DllImport("kernel32.dll")] private static extern uint GetCurrentThreadId();
+        [DllImport("kernel32.dll")] private static extern IntPtr OpenProcess(uint access, bool inherit, uint pid);
+        [DllImport("kernel32.dll")] private static extern bool CloseHandle(IntPtr h);
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] private static extern bool QueryFullProcessImageName(IntPtr h, int flags, StringBuilder sb, ref int size);
+        [DllImport("dwmapi.dll")] private static extern int DwmGetWindowAttribute(IntPtr hwnd, int attr, out int val, int size);
+
+        private static readonly uint SelfPid = (uint)Process.GetCurrentProcess().Id;
+        private static readonly string[] SkipClasses = { "Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd", "Windows.UI.Core.CoreWindow" };
+
+        public static List<RunWin> EnumRunning()
+        {
+            List<RunWin> list = new List<RunWin>();
+            EnumWindows(delegate(IntPtr h, IntPtr l)
+            {
+                try
+                {
+                    if (!IsWindowVisible(h)) return true;
+                    int ex = GetWindowLong(h, -20);
+                    bool tool = (ex & 0x80) != 0;
+                    bool app = (ex & 0x40000) != 0;
+                    if (tool && !app) return true;
+                    if (!app && GetWindow(h, 4) != IntPtr.Zero) return true;
+                    int cloaked;
+                    if (DwmGetWindowAttribute(h, 14, out cloaked, 4) == 0 && cloaked != 0) return true;
+                    int len = GetWindowTextLength(h);
+                    if (len <= 0) return true;
+                    uint pid;
+                    GetWindowThreadProcessId(h, out pid);
+                    if (pid == SelfPid) return true;
+                    StringBuilder cls = new StringBuilder(128);
+                    GetClassName(h, cls, cls.Capacity);
+                    string cn = cls.ToString();
+                    for (int i = 0; i < SkipClasses.Length; i++)
+                        if (cn == SkipClasses[i]) return true;
+                    StringBuilder title = new StringBuilder(len + 1);
+                    GetWindowText(h, title, title.Capacity);
+                    RECT rc;
+                    GetWindowRect(h, out rc);
+                    RunWin w = new RunWin();
+                    w.H = h;
+                    w.Title = title.ToString();
+                    w.Pid = pid;
+                    w.Exe = ExeOf(pid);
+                    w.Min = IsIconic(h);
+                    w.Rect = Rectangle.FromLTRB(rc.Left, rc.Top, rc.Right, rc.Bottom);
+                    list.Add(w);
+                }
+                catch { }
+                return true;
+            }, IntPtr.Zero);
+            return list;
+        }
+
+        public static string ExeOf(uint pid)
+        {
+            IntPtr h = OpenProcess(0x1000, false, pid);
+            if (h == IntPtr.Zero) return null;
+            try
+            {
+                StringBuilder sb = new StringBuilder(1024);
+                int size = sb.Capacity;
+                return QueryFullProcessImageName(h, 0, sb, ref size) ? sb.ToString() : null;
+            }
+            finally
+            {
+                CloseHandle(h);
+            }
+        }
+
+        public static void Activate(IntPtr h)
+        {
+            if (IsIconic(h)) ShowWindow(h, 9);
+            uint pid;
+            uint target = GetWindowThreadProcessId(h, out pid);
+            uint me = GetCurrentThreadId();
+            bool attached = false;
+            if (target != me) attached = AttachThreadInput(me, target, true);
+            SetForegroundWindow(h);
+            if (attached) AttachThreadInput(me, target, false);
+        }
+
+        public static void Minimize(IntPtr h) { ShowWindow(h, 6); }
+
+        public static void CloseWindow(IntPtr h) { PostMessage(h, 0x10, IntPtr.Zero, IntPtr.Zero); }
+
+        public static bool TrayRect(out Rectangle r)
+        {
+            r = Rectangle.Empty;
+            IntPtr tw = FindWindow("Shell_TrayWnd", null);
+            if (tw == IntPtr.Zero) return false;
+            RECT rc;
+            if (!GetWindowRect(tw, out rc)) return false;
+            r = Rectangle.FromLTRB(rc.Left, rc.Top, rc.Right, rc.Bottom);
+            return true;
+        }
+
+        // 取不到 exe 图标时（UWP 等），直接用窗口自己的图标
+        public static Bitmap WindowIcon(IntPtr h, int size)
+        {
+            try
+            {
+                IntPtr result;
+                IntPtr ic = IntPtr.Zero;
+                if (SendMessageTimeout(h, 0x7F, (IntPtr)1, IntPtr.Zero, 2, 120, out result) != IntPtr.Zero) ic = result;
+                if (ic == IntPtr.Zero) ic = GetClassLongPtr(h, -14);
+                if (ic == IntPtr.Zero && SendMessageTimeout(h, 0x7F, (IntPtr)2, IntPtr.Zero, 2, 120, out result) != IntPtr.Zero) ic = result;
+                if (ic == IntPtr.Zero) return null;
+                using (Icon icon = Icon.FromHandle(ic))
+                using (Bitmap raw = icon.ToBitmap())
+                {
+                    Bitmap bmp = new Bitmap(size, size, PixelFormat.Format32bppPArgb);
+                    using (Graphics g = Graphics.FromImage(bmp))
+                    {
+                        g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                        g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+                        g.DrawImage(raw, new Rectangle(0, 0, size, size));
+                    }
+                    return bmp;
+                }
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
         // ---- 图标 ----
         private static readonly Dictionary<string, Bitmap> IconCache = new Dictionary<string, Bitmap>(StringComparer.OrdinalIgnoreCase);
 
@@ -624,8 +774,31 @@ namespace DeskDock
 
     // ===================== 底部程序坞 =====================
 
+    internal sealed class RunWin
+    {
+        public IntPtr H;
+        public string Title;
+        public uint Pid;
+        public string Exe;
+        public bool Min;
+        public Rectangle Rect;
+    }
+
+    internal sealed class RunApp
+    {
+        public string Key;
+        public string Exe;
+        public string Label;
+        public List<RunWin> Wins = new List<RunWin>();
+        public bool Active;
+        public bool AllMin;
+    }
+
     internal sealed class DockItem
     {
+        public string Label;
+        public RunApp App;
+        public bool IsExtra;
         public AppEntry Entry;
         public Bitmap Icon;
         public bool IsGrid;
@@ -669,6 +842,20 @@ namespace DeskDock
         private bool _iconsHidden = true;
         private bool _taskbarHidden = true;
 
+        private readonly System.Windows.Forms.Timer _runTimer = new System.Windows.Forms.Timer();
+        private readonly Dictionary<string, string> _labelCache = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<string, string> _pinExe = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        private readonly List<string> _runOrder = new List<string>();
+        private List<RunWin> _wins = new List<RunWin>();
+        private List<RunApp> _pinApps = new List<RunApp>();
+        private List<RunApp> _extras = new List<RunApp>();
+        private string _runSig = "";
+        private IntPtr _lastFg = IntPtr.Zero;
+        private int _baseTop, _lift;
+        private float _slide;
+        private long _hideSince;
+        private bool _hiddenDrawn;
+
         private int R(float v) { return (int)Math.Round(v * _s); }
 
         protected override CreateParams CreateParams
@@ -698,7 +885,7 @@ namespace DeskDock
             Directory.CreateDirectory(Native.DataDir);
             FormBorderStyle = FormBorderStyle.None;
             ShowInTaskbar = false;
-            TopMost = false;
+            TopMost = true;
             StartPosition = FormStartPosition.Manual;
             AutoScaleMode = AutoScaleMode.None;
             AllowDrop = true;
@@ -708,6 +895,8 @@ namespace DeskDock
             _tick.Tick += delegate { Tick(); };
             _reload.Interval = 700;
             _reload.Tick += delegate { _reload.Stop(); ReloadAll(); };
+            _runTimer.Interval = 700;
+            _runTimer.Tick += delegate { RefreshRunning(false); };
             RebuildWatchers();
             SystemEvents.DisplaySettingsChanged += delegate { PlaceDockSoon(); };
         }
@@ -722,6 +911,8 @@ namespace DeskDock
             Native.SetTaskbarAutoHide(true);
             PlaceDock();
             PlaceDockSoon();
+            RefreshRunning(true);
+            _runTimer.Start();
             _tick.Start();
             if (ShotDir != null) StartShot();
         }
@@ -729,6 +920,7 @@ namespace DeskDock
         protected override void OnFormClosed(FormClosedEventArgs e)
         {
             _tick.Stop();
+            _runTimer.Stop();
             Native.SetDesktopIconsVisible(true);
             Native.SetTaskbarAutoHide(false);
             base.OnFormClosed(e);
@@ -795,14 +987,169 @@ namespace DeskDock
             _items.Clear();
             DockItem grid = new DockItem();
             grid.IsGrid = true;
+            grid.Label = "全部软件";
             _items.Add(grid);
             for (int i = 0; i < _pins.Count; i++)
             {
                 DockItem it = new DockItem();
                 it.Entry = _pins[i];
+                it.Label = _pins[i].Name;
+                it.App = i < _pinApps.Count ? _pinApps[i] : null;
                 it.Icon = Native.CachedIcon(_pins[i].Path, _iconPx);
                 _items.Add(it);
             }
+            for (int i = 0; i < _extras.Count; i++)
+            {
+                RunApp a = _extras[i];
+                DockItem it = new DockItem();
+                it.IsExtra = true;
+                it.App = a;
+                it.Label = a.Label;
+                it.Icon = a.Exe != null ? Native.CachedIcon(a.Exe, _iconPx) : Native.WindowIcon(a.Wins[0].H, _iconPx);
+                _items.Add(it);
+            }
+        }
+
+        private void ForceRebuild()
+        {
+            RefreshRunning(true);
+        }
+
+        private string Describe(string exe)
+        {
+            string s;
+            if (_labelCache.TryGetValue(exe, out s)) return s;
+            try { s = FileVersionInfo.GetVersionInfo(exe).FileDescription; }
+            catch { s = null; }
+            if (string.IsNullOrEmpty(s)) s = Path.GetFileNameWithoutExtension(exe);
+            _labelCache[exe] = s;
+            return s;
+        }
+
+        private string PinExe(AppEntry e)
+        {
+            string exe;
+            if (_pinExe.TryGetValue(e.Path, out exe)) return exe;
+            exe = null;
+            if (e.Path.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)) exe = e.Path;
+            else if (e.Path.EndsWith(".lnk", StringComparison.OrdinalIgnoreCase)) exe = Native.ShortcutTarget(e.Path);
+            _pinExe[e.Path] = exe;
+            return exe;
+        }
+
+        private RunApp MatchPin(AppEntry e, List<RunApp> apps, HashSet<RunApp> used)
+        {
+            string exe = PinExe(e);
+            if (!string.IsNullOrEmpty(exe))
+            {
+                for (int i = 0; i < apps.Count; i++)
+                    if (!used.Contains(apps[i]) && apps[i].Exe != null && string.Equals(apps[i].Exe, exe, StringComparison.OrdinalIgnoreCase)) return apps[i];
+            }
+            for (int i = 0; i < apps.Count; i++)
+            {
+                if (used.Contains(apps[i]) || apps[i].Exe == null) continue;
+                if (string.Equals(Path.GetFileNameWithoutExtension(apps[i].Exe), e.Name, StringComparison.OrdinalIgnoreCase)) return apps[i];
+            }
+            return null;
+        }
+
+        // 枚举当前窗口，按程序归组，与已固定的图标对上号
+        private void RefreshRunning(bool force)
+        {
+            if (!force && (_dragging || _menuOpen)) return;
+            List<RunWin> wins;
+            try { wins = Native.EnumRunning(); }
+            catch { return; }
+            _wins = wins;
+
+            IntPtr fg = Native.GetForegroundWindow();
+            bool ours = fg == Handle || (_launch != null && !_launch.IsDisposed && fg == _launch.Handle);
+            if (!ours) _lastFg = fg;
+
+            Dictionary<string, RunApp> map = new Dictionary<string, RunApp>();
+            List<string> seen = new List<string>();
+            for (int i = 0; i < wins.Count; i++)
+            {
+                RunWin w = wins[i];
+                string exeName = w.Exe == null ? "" : Path.GetFileName(w.Exe);
+                bool hosted = w.Exe == null || exeName.Equals("ApplicationFrameHost.exe", StringComparison.OrdinalIgnoreCase);
+                string key = hosted ? "h:" + w.H.ToInt64() : w.Exe.ToLowerInvariant();
+                RunApp a;
+                if (!map.TryGetValue(key, out a))
+                {
+                    a = new RunApp();
+                    a.Key = key;
+                    a.Exe = hosted ? null : w.Exe;
+                    a.Label = hosted ? w.Title : Describe(w.Exe);
+                    a.AllMin = true;
+                    map[key] = a;
+                    seen.Add(key);
+                }
+                a.Wins.Add(w);
+                if (!w.Min) a.AllMin = false;
+                if (w.H == _lastFg) a.Active = true;
+            }
+
+            // 保持稳定的先后顺序，不因窗口切换而乱跳
+            List<string> order = new List<string>();
+            for (int i = 0; i < _runOrder.Count; i++)
+                if (map.ContainsKey(_runOrder[i])) order.Add(_runOrder[i]);
+            for (int i = 0; i < seen.Count; i++)
+                if (!order.Contains(seen[i])) order.Add(seen[i]);
+            _runOrder.Clear();
+            _runOrder.AddRange(order);
+            List<RunApp> apps = new List<RunApp>();
+            for (int i = 0; i < order.Count; i++) apps.Add(map[order[i]]);
+
+            HashSet<RunApp> used = new HashSet<RunApp>();
+            List<RunApp> pinApps = new List<RunApp>();
+            for (int i = 0; i < _pins.Count; i++)
+            {
+                RunApp m = MatchPin(_pins[i], apps, used);
+                if (m != null) used.Add(m);
+                pinApps.Add(m);
+            }
+            List<RunApp> extras = new List<RunApp>();
+            for (int i = 0; i < apps.Count; i++)
+                if (!used.Contains(apps[i])) extras.Add(apps[i]);
+
+            StringBuilder sig = new StringBuilder();
+            for (int i = 0; i < _pins.Count; i++) sig.Append(_pins[i].Path).Append('=').Append(pinApps[i] == null ? "-" : pinApps[i].Key).Append('|');
+            sig.Append('#');
+            for (int i = 0; i < extras.Count; i++) sig.Append(extras[i].Key).Append('|');
+            string signature = sig.ToString();
+
+            _pinApps = pinApps;
+            _extras = extras;
+            if (force || signature != _runSig)
+            {
+                _runSig = signature;
+                Build();
+                PlaceDock();
+                return;
+            }
+            for (int i = 0; i < _pins.Count && 1 + i < _items.Count; i++) _items[1 + i].App = pinApps[i];
+            for (int i = 0; i < extras.Count && 1 + _pins.Count + i < _items.Count; i++) _items[1 + _pins.Count + i].App = extras[i];
+            _dirty = true;
+        }
+
+        private void ActivateApp(RunApp app)
+        {
+            if (app == null || app.Wins.Count == 0) return;
+            int cur = -1;
+            for (int i = 0; i < app.Wins.Count; i++)
+                if (app.Wins[i].H == _lastFg) cur = i;
+            if (app.Wins.Count == 1)
+            {
+                RunWin w = app.Wins[0];
+                if (cur == 0 && !w.Min) { Native.Minimize(w.H); return; }
+                Native.Activate(w.H);
+                _lastFg = w.H;
+                return;
+            }
+            RunWin next = app.Wins[cur >= 0 ? (cur + 1) % app.Wins.Count : 0];
+            Native.Activate(next.H);
+            _lastFg = next.H;
         }
 
         public bool IsPinned(string path)
@@ -817,8 +1164,7 @@ namespace DeskDock
             if (IsPinned(entry.Path)) return;
             _pins.Add(entry);
             SavePins();
-            Build();
-            PlaceDock();
+            ForceRebuild();
         }
 
         public void Unpin(string path)
@@ -832,15 +1178,14 @@ namespace DeskDock
                 }
             }
             SavePins();
-            Build();
-            PlaceDock();
+            ForceRebuild();
         }
 
         private void ReloadAll()
         {
             LoadPins();
-            Build();
-            PlaceDock();
+            _pinExe.Clear();
+            ForceRebuild();
             if (_launch != null && !_launch.IsDisposed) _launch.Reload(Catalog.Scan());
         }
 
@@ -891,22 +1236,37 @@ namespace DeskDock
 
         // ---------- 布局 ----------
 
+        private bool DivAfter(int i)
+        {
+            int n = _items.Count;
+            int p = _pins.Count;
+            if (n <= 1) return false;
+            if (i == 0) return true;
+            return p > 0 && i == p && n > p + 1;
+        }
+
+        private int Dividers()
+        {
+            int n = _items.Count;
+            int p = _pins.Count;
+            if (n <= 1) return 0;
+            return 1 + (p > 0 && n > p + 1 ? 1 : 0);
+        }
+
         private int BaseTotal()
         {
             int n = _items.Count;
-            return n * _baseSz + (n - 1) * _gap + (n > 1 ? _div : 0);
+            return n * _baseSz + (n - 1) * _gap + Dividers() * _div;
         }
 
         private void PlaceDock()
         {
             Rectangle screen = Screen.PrimaryScreen.Bounds;
-            Rectangle wa = Screen.PrimaryScreen.WorkingArea;
             _w = Math.Min(screen.Width - R(16), BaseTotal() + _in * 2 + R(360));
             _h = R(176);
-            int taskbar = Math.Max(0, screen.Bottom - wa.Bottom);
             int left = screen.Left + (screen.Width - _w) / 2;
-            int top = screen.Bottom - taskbar - _h - R(2);
-            SetBounds(left, top, _w, _h);
+            _baseTop = screen.Bottom - _h - R(2);
+            SetBounds(left, _baseTop - _lift, _w, _h);
             ComputeTargets();
             for (int i = 0; i < _items.Count; i++)
             {
@@ -941,7 +1301,7 @@ namespace DeskDock
                 DockItem it = _items[i];
                 it.BaseC = cx + _baseSz / 2f;
                 cx += _baseSz + _gap;
-                if (i == 0 && n > 1) cx += _div;
+                if (DivAfter(i)) cx += _div;
                 float sc = 1f;
                 if (mag)
                 {
@@ -951,7 +1311,7 @@ namespace DeskDock
                 it.TScale = sc;
                 total += _baseSz * sc;
             }
-            total += (n - 1) * _gap + (n > 1 ? _div : 0);
+            total += (n - 1) * _gap + Dividers() * _div;
             float x = (_w - total) / 2f;
             for (int i = 0; i < n; i++)
             {
@@ -959,7 +1319,7 @@ namespace DeskDock
                 float wd = _baseSz * it.TScale;
                 it.TX = x + wd / 2f;
                 x += wd + _gap;
-                if (i == 0 && n > 1) x += _div;
+                if (DivAfter(i)) x += _div;
             }
         }
 
@@ -1007,6 +1367,7 @@ namespace DeskDock
 
         private int HitItem(Point p)
         {
+            if (_slide > 0.2f) return -1;
             for (int i = 0; i < _items.Count; i++)
             {
                 RectangleF r = IconRect(_items[i]);
@@ -1020,6 +1381,7 @@ namespace DeskDock
         private void Tick()
         {
             if (!IsHandleCreated || !Visible) return;
+            UpdateAutoHide();
             UpdateHover();
             ComputeTargets();
             bool moved = Animate();
@@ -1030,8 +1392,70 @@ namespace DeskDock
             }
         }
 
+        private bool Overlaps()
+        {
+            RectangleF pill = PillRect();
+            Rectangle r = new Rectangle(Left + (int)pill.Left, Top + (int)pill.Top - R(30), (int)pill.Width, (int)pill.Height + R(30) + _bottomGap);
+            for (int i = 0; i < _wins.Count; i++)
+                if (!_wins[i].Min && _wins[i].Rect.IntersectsWith(r)) return true;
+            return false;
+        }
+
+        // 窗口把程序坞挡住时自动滑下去，鼠标碰到屏幕底边再滑出来；系统任务栏弹出时程序坞自动抬高
+        private void UpdateAutoHide()
+        {
+            Rectangle screen = Screen.PrimaryScreen.Bounds;
+            Point c = Control.MousePosition;
+            int lift = 0;
+            Rectangle tray;
+            if (Native.TrayRect(out tray))
+            {
+                int vis = screen.Bottom - tray.Top;
+                if (vis > R(8)) lift = vis;
+            }
+            if (lift != _lift)
+            {
+                _lift = lift;
+                SetBounds(Left, _baseTop - _lift, _w, _h);
+                _dirty = true;
+            }
+
+            bool keep = !Settings.AutoHideDock || _launch != null || _menuOpen || _dragging || _downIdx >= 0 || _hover;
+            if (!keep)
+            {
+                RectangleF pill = PillRect();
+                int zoneTop = Top + (int)pill.Top - R(70);
+                Rectangle zone = new Rectangle(Left + (int)pill.Left - R(60), zoneTop, (int)pill.Width + R(120), screen.Bottom - zoneTop);
+                bool atEdge = c.Y >= screen.Bottom - 2;
+                bool onTray = lift > 0 && c.Y >= screen.Bottom - lift;
+                if (atEdge || onTray || (_slide < 0.5f && zone.Contains(c))) keep = true;
+                else if (!Overlaps()) keep = true;
+            }
+            long now = _clock.ElapsedMilliseconds;
+            if (keep) _hideSince = 0;
+            else if (_hideSince == 0) _hideSince = now;
+            float target = (!keep && now - _hideSince > 450) ? 1f : 0f;
+            float d = target - _slide;
+            if (Math.Abs(d) > 0.004f)
+            {
+                _slide += d * (target > _slide ? 0.22f : 0.3f);
+                _dirty = true;
+            }
+            else if (_slide != target)
+            {
+                _slide = target;
+                _dirty = true;
+            }
+        }
+
         private void UpdateHover()
         {
+            if (_slide > 0.05f)
+            {
+                _hover = false;
+                if (_hoverIdx != -1) { _hoverIdx = -1; _dirty = true; }
+                return;
+            }
             if (_dragging) return;
             Point c = Control.MousePosition;
             Point p = PointToClient(c);
@@ -1059,6 +1483,15 @@ namespace DeskDock
         private void Draw()
         {
             if (!IsHandleCreated || _w <= 0 || _h <= 0) return;
+            if (_slide >= 0.995f)
+            {
+                if (_hiddenDrawn) return;
+                _hiddenDrawn = true;
+            }
+            else
+            {
+                _hiddenDrawn = false;
+            }
             if (_frame == null || _frame.Width != _w || _frame.Height != _h)
             {
                 if (_frame != null) _frame.Dispose();
@@ -1078,6 +1511,7 @@ namespace DeskDock
             g.InterpolationMode = InterpolationMode.HighQualityBicubic;
             g.PixelOffsetMode = PixelOffsetMode.HighQuality;
             g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
+            g.TranslateTransform(0, _slide * (_pillH + _bottomGap + R(16)));
 
             RectangleF pill = PillRect();
             float rad = R(22);
@@ -1089,11 +1523,10 @@ namespace DeskDock
                 g.FillPath(lb, gp);
             Gfx.Stroke(g, Color.FromArgb(78, 255, 255, 255), new RectangleF(pill.X + 0.5f, pill.Y + 0.5f, pill.Width - 1, pill.Height - 1), rad, 1f);
 
-            if (_items.Count > 1)
+            for (int i = 0; i + 1 < _items.Count; i++)
             {
-                RectangleF r0 = IconRect(_items[0]);
-                RectangleF r1 = IconRect(_items[1]);
-                float mid = (r0.Right + r1.Left) / 2f;
+                if (!DivAfter(i)) continue;
+                float mid = (IconRect(_items[i]).Right + IconRect(_items[i + 1]).Left) / 2f;
                 using (Pen pen = new Pen(Color.FromArgb(70, 255, 255, 255), Math.Max(1f, _s)))
                     g.DrawLine(pen, mid, pill.Top + _in, mid, pill.Bottom - _in);
             }
@@ -1102,6 +1535,7 @@ namespace DeskDock
             {
                 if (_dragging && i == _downIdx) continue;
                 DrawItem(g, _items[i], IconRect(_items[i]), 1f);
+                if (_items[i].App != null) DrawDot(g, _items[i], pill);
             }
 
             if (_dragging && _downIdx >= 0 && _downIdx < _items.Count)
@@ -1115,8 +1549,17 @@ namespace DeskDock
             {
                 DockItem it = _items[_hoverIdx];
                 RectangleF r = IconRect(it);
-                DrawLabel(g, it.IsGrid ? "全部软件" : it.Entry.Name, r.Left + r.Width / 2f, r.Top - R(8), false);
+                DrawLabel(g, it.Label ?? "", r.Left + r.Width / 2f, r.Top - R(8), false);
             }
+        }
+
+        // 运行中的程序在图标下方亮一个小点；当前窗口是蓝点，最小化的变暗
+        private void DrawDot(Graphics g, DockItem it, RectangleF pill)
+        {
+            float d = Math.Max(4f, 4.6f * _s);
+            Color c = it.App.Active ? Color.FromArgb(255, 84, 172, 255) : Color.FromArgb(it.App.AllMin ? 110 : 225, 255, 255, 255);
+            using (SolidBrush b = new SolidBrush(c))
+                g.FillEllipse(b, it.X - d / 2f, pill.Bottom - _in / 2f - d / 2f, d, d);
         }
 
         private void DrawItem(Graphics g, DockItem it, RectangleF r, float alpha)
@@ -1181,7 +1624,7 @@ namespace DeskDock
 
         protected override void OnMouseMove(MouseEventArgs e)
         {
-            if (e.Button == MouseButtons.Left && _downIdx > 0)
+            if (e.Button == MouseButtons.Left && _downIdx > 0 && _downIdx <= _pins.Count)
             {
                 if (!_dragging && Math.Abs(e.X - _down.X) + Math.Abs(e.Y - _down.Y) > R(8))
                 {
@@ -1198,7 +1641,7 @@ namespace DeskDock
                     {
                         int target = _downIdx;
                         float best = float.MaxValue;
-                        for (int j = 1; j < _items.Count; j++)
+                        for (int j = 1; j <= _pins.Count; j++)
                         {
                             float d = Math.Abs(e.X - _items[j].BaseC);
                             if (d < best) { best = d; target = j; }
@@ -1233,23 +1676,24 @@ namespace DeskDock
                 _dirty = true;
                 if (wasDragging)
                 {
-                    if (remove && idx > 0 && idx < _items.Count)
+                    if (remove && idx > 0 && idx <= _pins.Count)
                     {
                         _pins.RemoveAt(idx - 1);
                         SavePins();
-                        Build();
-                        PlaceDock();
+                        ForceRebuild();
                     }
                     else
                     {
                         SavePins();
+                        ForceRebuild();
                     }
                 }
                 else if (idx >= 0 && idx < _items.Count)
                 {
                     DockItem it = _items[idx];
                     if (it.IsGrid) ToggleLaunchpad();
-                    else
+                    else if (it.App != null && it.App.Wins.Count > 0) ActivateApp(it.App);
+                    else if (it.Entry != null)
                     {
                         it.BounceAt = _clock.ElapsedMilliseconds;
                         Catalog.Open(it.Entry);
@@ -1283,8 +1727,7 @@ namespace DeskDock
             if (added)
             {
                 SavePins();
-                Build();
-                PlaceDock();
+                ForceRebuild();
             }
         }
 
@@ -1296,9 +1739,42 @@ namespace DeskDock
             if (idx > 0)
             {
                 AppEntry entry = _items[idx].Entry;
-                m.Items.Add("打开", null, delegate { Catalog.Open(entry); });
-                m.Items.Add("打开所在位置", null, delegate { Catalog.Reveal(entry.Path); });
-                m.Items.Add("从程序坞移出", null, delegate { Unpin(entry.Path); });
+                RunApp app = _items[idx].App;
+                if (app != null && app.Wins.Count > 0)
+                {
+                    if (app.Wins.Count > 1)
+                    {
+                        for (int k = 0; k < app.Wins.Count && k < 12; k++)
+                        {
+                            RunWin rw = app.Wins[k];
+                            string t = rw.Title.Length > 42 ? rw.Title.Substring(0, 42) + "…" : rw.Title;
+                            m.Items.Add(t.Replace("&", "&&"), null, delegate { Native.Activate(rw.H); _lastFg = rw.H; });
+                        }
+                    }
+                    else
+                    {
+                        m.Items.Add("切换到窗口", null, delegate { ActivateApp(app); });
+                    }
+                    m.Items.Add("关闭窗口", null, delegate
+                    {
+                        for (int k = 0; k < app.Wins.Count; k++) Native.CloseWindow(app.Wins[k].H);
+                    });
+                    m.Items.Add(new ToolStripSeparator());
+                }
+                else if (entry != null)
+                {
+                    m.Items.Add("打开", null, delegate { Catalog.Open(entry); });
+                }
+                if (entry != null)
+                {
+                    m.Items.Add("打开所在位置", null, delegate { Catalog.Reveal(entry.Path); });
+                    m.Items.Add("从程序坞移出", null, delegate { Unpin(entry.Path); });
+                }
+                else if (app != null && app.Exe != null)
+                {
+                    string exe = app.Exe;
+                    m.Items.Add("固定到程序坞", null, delegate { Pin(Catalog.MakeEntry(exe)); });
+                }
                 m.Items.Add(new ToolStripSeparator());
             }
             m.Items.Add("添加程序或文件…", null, delegate { AddByDialog(false); });
@@ -1312,6 +1788,10 @@ namespace DeskDock
             bar.Checked = _taskbarHidden;
             bar.Click += delegate { _taskbarHidden = !_taskbarHidden; Native.SetTaskbarAutoHide(_taskbarHidden); PlaceDockSoon(); };
             m.Items.Add(bar);
+            ToolStripMenuItem hide = new ToolStripMenuItem("窗口挡住时自动隐藏程序坞");
+            hide.Checked = Settings.AutoHideDock;
+            hide.Click += delegate { Settings.AutoHideDock = !Settings.AutoHideDock; Settings.Save(); };
+            m.Items.Add(hide);
             ToolStripMenuItem start = new ToolStripMenuItem("全部软件里包含开始菜单程序");
             start.Checked = Settings.StartMenu;
             start.Click += delegate { Settings.StartMenu = !Settings.StartMenu; Settings.Save(); RebuildWatchers(); ReloadAll(); };
@@ -1374,29 +1854,21 @@ namespace DeskDock
                     switch (step)
                     {
                         case 0:
-                            SaveShot("1_dock.png", new Rectangle(Left, Top, _w, _h));
+                            SaveShot("0_full.png", Screen.PrimaryScreen.Bounds);
+                            Cursor.Position = new Point(Screen.PrimaryScreen.Bounds.Width / 2, Screen.PrimaryScreen.Bounds.Bottom - 1);
+                            break;
+                        case 1:
+                            SaveShot("1_dock.png", new Rectangle(0, Screen.PrimaryScreen.Bounds.Bottom - R(300), Screen.PrimaryScreen.Bounds.Width, R(300)));
                             if (_items.Count > 4)
                                 Cursor.Position = PointToScreen(new Point((int)_items[4].BaseC, _h - _bottomGap - _in - _baseSz / 2));
                             break;
-                        case 1:
-                            SaveShot("2_dock_hover.png", new Rectangle(Left, Top, _w, _h));
+                        case 2:
+                            SaveShot("2_dock_hover.png", new Rectangle(0, Screen.PrimaryScreen.Bounds.Bottom - R(300), Screen.PrimaryScreen.Bounds.Width, R(300)));
                             Cursor.Position = new Point(8, 8);
                             ToggleLaunchpad();
                             break;
-                        case 2:
-                            SaveShot("3_pad_apps.png", Screen.PrimaryScreen.Bounds);
-                            if (_launch != null) _launch.SetCategory(Kind.All);
-                            break;
                         case 3:
-                            SaveShot("4_pad_all.png", Screen.PrimaryScreen.Bounds);
-                            if (_launch != null) _launch.SetCategory(Kind.Doc);
-                            break;
-                        case 4:
-                            SaveShot("5_pad_docs.png", Screen.PrimaryScreen.Bounds);
-                            if (_launch != null) _launch.SetCategory(Kind.New);
-                            break;
-                        case 5:
-                            SaveShot("6_pad_new.png", Screen.PrimaryScreen.Bounds);
+                            SaveShot("3_pad_apps.png", Screen.PrimaryScreen.Bounds);
                             t.Stop();
                             Close();
                             break;
