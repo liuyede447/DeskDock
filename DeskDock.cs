@@ -6,6 +6,7 @@ using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
 using System.Drawing.Text;
 using System.IO;
+using System.Net.NetworkInformation;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
@@ -78,7 +79,8 @@ namespace DeskDock
     internal static class Settings
     {
         public static bool StartMenu;
-        public static bool AutoHideDock = true;
+        public static int DockMode = 1;
+        public static bool ShowStatus = true;
 
         private static string FilePath { get { return System.IO.Path.Combine(Native.DataDir, "settings.txt"); } }
 
@@ -92,7 +94,8 @@ namespace DeskDock
                 {
                     string[] kv = lines[i].Split('=');
                     if (kv.Length == 2 && kv[0].Trim() == "startmenu") StartMenu = kv[1].Trim() == "1";
-                    if (kv.Length == 2 && kv[0].Trim() == "autohide") AutoHideDock = kv[1].Trim() == "1";
+                    if (kv.Length == 2 && kv[0].Trim() == "dockmode") { int m; if (int.TryParse(kv[1].Trim(), out m) && m >= 0 && m <= 2) DockMode = m; }
+                    if (kv.Length == 2 && kv[0].Trim() == "status") ShowStatus = kv[1].Trim() == "1";
                 }
             }
             catch { }
@@ -100,7 +103,7 @@ namespace DeskDock
 
         public static void Save()
         {
-            try { File.WriteAllLines(FilePath, new string[] { "startmenu=" + (StartMenu ? "1" : "0"), "autohide=" + (AutoHideDock ? "1" : "0") }); }
+            try { File.WriteAllLines(FilePath, new string[] { "startmenu=" + (StartMenu ? "1" : "0"), "dockmode=" + DockMode, "status=" + (ShowStatus ? "1" : "0") }); }
             catch { }
         }
     }
@@ -199,6 +202,114 @@ namespace DeskDock
             }
             mid.Dispose();
             return result;
+        }
+    }
+
+    // 主音量：读取、调节、静音
+    internal static class Audio
+    {
+        [ComImport, Guid("BCDE0395-E52F-467C-8E3D-C4579291692E")]
+        private class MMDeviceEnumerator { }
+
+        [ComImport, Guid("A95664D2-9614-4F35-A746-DE8DB63617E6"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        private interface IMMDeviceEnumerator
+        {
+            [PreserveSig] int EnumAudioEndpoints(int dataFlow, int stateMask, out IntPtr devices);
+            [PreserveSig] int GetDefaultAudioEndpoint(int dataFlow, int role, out IMMDevice device);
+        }
+
+        [ComImport, Guid("D666063F-1587-4E43-81F1-B948E807363F"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        private interface IMMDevice
+        {
+            [PreserveSig] int Activate(ref Guid iid, int clsCtx, IntPtr activationParams, [MarshalAs(UnmanagedType.IUnknown)] out object iface);
+        }
+
+        [ComImport, Guid("5CDF2C82-841E-4546-9722-0CF74078229A"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        private interface IAudioEndpointVolume
+        {
+            [PreserveSig] int RegisterControlChangeNotify(IntPtr p);
+            [PreserveSig] int UnregisterControlChangeNotify(IntPtr p);
+            [PreserveSig] int GetChannelCount(out uint count);
+            [PreserveSig] int SetMasterVolumeLevel(float level, ref Guid ctx);
+            [PreserveSig] int SetMasterVolumeLevelScalar(float level, ref Guid ctx);
+            [PreserveSig] int GetMasterVolumeLevel(out float level);
+            [PreserveSig] int GetMasterVolumeLevelScalar(out float level);
+            [PreserveSig] int SetChannelVolumeLevel(uint ch, float level, ref Guid ctx);
+            [PreserveSig] int SetChannelVolumeLevelScalar(uint ch, float level, ref Guid ctx);
+            [PreserveSig] int GetChannelVolumeLevel(uint ch, out float level);
+            [PreserveSig] int GetChannelVolumeLevelScalar(uint ch, out float level);
+            [PreserveSig] int SetMute([MarshalAs(UnmanagedType.Bool)] bool mute, ref Guid ctx);
+            [PreserveSig] int GetMute([MarshalAs(UnmanagedType.Bool)] out bool mute);
+        }
+
+        private static IAudioEndpointVolume _ep;
+
+        private static IAudioEndpointVolume Endpoint()
+        {
+            if (_ep != null) return _ep;
+            try
+            {
+                IMMDeviceEnumerator en = (IMMDeviceEnumerator)new MMDeviceEnumerator();
+                IMMDevice dev;
+                if (en.GetDefaultAudioEndpoint(0, 1, out dev) != 0 || dev == null) return null;
+                Guid iid = new Guid("5CDF2C82-841E-4546-9722-0CF74078229A");
+                object o;
+                if (dev.Activate(ref iid, 23, IntPtr.Zero, out o) != 0) return null;
+                _ep = (IAudioEndpointVolume)o;
+                return _ep;
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        public static bool Get(out float volume, out bool muted)
+        {
+            volume = 0;
+            muted = false;
+            IAudioEndpointVolume ep = Endpoint();
+            if (ep == null) return false;
+            try
+            {
+                if (ep.GetMasterVolumeLevelScalar(out volume) != 0) { _ep = null; return false; }
+                ep.GetMute(out muted);
+                return true;
+            }
+            catch
+            {
+                _ep = null;
+                return false;
+            }
+        }
+
+        public static void Set(float volume)
+        {
+            IAudioEndpointVolume ep = Endpoint();
+            if (ep == null) return;
+            try
+            {
+                Guid ctx = Guid.Empty;
+                ep.SetMasterVolumeLevelScalar(Math.Max(0f, Math.Min(1f, volume)), ref ctx);
+                bool m;
+                ep.GetMute(out m);
+                if (m && volume > 0) ep.SetMute(false, ref ctx);
+            }
+            catch { _ep = null; }
+        }
+
+        public static void ToggleMute()
+        {
+            IAudioEndpointVolume ep = Endpoint();
+            if (ep == null) return;
+            try
+            {
+                Guid ctx = Guid.Empty;
+                bool m;
+                ep.GetMute(out m);
+                ep.SetMute(!m, ref ctx);
+            }
+            catch { _ep = null; }
         }
     }
 
@@ -537,6 +648,90 @@ namespace DeskDock
 
         public static void CloseWindow(IntPtr h) { PostMessage(h, 0x10, IntPtr.Zero, IntPtr.Zero); }
 
+        [DllImport("user32.dll")] private static extern void keybd_event(byte vk, byte scan, uint flags, UIntPtr extra);
+        [DllImport("user32.dll")] public static extern bool RegisterHotKey(IntPtr h, int id, uint mod, uint vk);
+        [DllImport("user32.dll")] public static extern bool UnregisterHotKey(IntPtr h, int id);
+        [DllImport("imm32.dll")] private static extern IntPtr ImmGetDefaultIMEWnd(IntPtr h);
+
+        // 模拟组合键，例如 Win+A、Win+N
+        public static void KeyChord(params byte[] keys)
+        {
+            for (int i = 0; i < keys.Length; i++) keybd_event(keys[i], 0, 0, UIntPtr.Zero);
+            for (int i = keys.Length - 1; i >= 0; i--) keybd_event(keys[i], 0, 2, UIntPtr.Zero);
+        }
+
+        // 输入法状态：1 中文，0 英文，-1 未知
+        public static int ImeMode(IntPtr hwnd)
+        {
+            try
+            {
+                if (hwnd == IntPtr.Zero) return -1;
+                IntPtr ime = ImmGetDefaultIMEWnd(hwnd);
+                if (ime == IntPtr.Zero) return -1;
+                IntPtr res;
+                if (SendMessageTimeout(ime, 0x283, (IntPtr)1, IntPtr.Zero, 2, 80, out res) == IntPtr.Zero) return -1;
+                return (res.ToInt64() & 1) != 0 ? 1 : 0;
+            }
+            catch { return -1; }
+        }
+
+        public static bool ImeToggle(IntPtr hwnd)
+        {
+            try
+            {
+                if (hwnd == IntPtr.Zero) return false;
+                IntPtr ime = ImmGetDefaultIMEWnd(hwnd);
+                if (ime == IntPtr.Zero) return false;
+                IntPtr res;
+                if (SendMessageTimeout(ime, 0x283, (IntPtr)1, IntPtr.Zero, 2, 120, out res) == IntPtr.Zero) return false;
+                IntPtr r2;
+                return SendMessageTimeout(ime, 0x283, (IntPtr)2, (IntPtr)(res.ToInt64() ^ 1), 2, 120, out r2) != IntPtr.Zero;
+            }
+            catch { return false; }
+        }
+
+        private static bool _appBar;
+
+        // 把屏幕底部一条留给程序坞，最大化的窗口就不会再盖住它
+        public static void AppBarSet(IntPtr hwnd, Rectangle screen, int height)
+        {
+            try
+            {
+                APPBARDATA abd = new APPBARDATA();
+                abd.cbSize = Marshal.SizeOf(typeof(APPBARDATA));
+                abd.hWnd = hwnd;
+                if (!_appBar)
+                {
+                    abd.uCallbackMessage = 0x0400 + 77;
+                    SHAppBarMessage(0, ref abd);
+                    _appBar = true;
+                }
+                abd.uEdge = 3;
+                abd.left = screen.Left;
+                abd.right = screen.Right;
+                abd.bottom = screen.Bottom;
+                abd.top = screen.Bottom - height;
+                SHAppBarMessage(2, ref abd);
+                abd.top = abd.bottom - height;
+                SHAppBarMessage(3, ref abd);
+            }
+            catch { }
+        }
+
+        public static void AppBarRemove(IntPtr hwnd)
+        {
+            if (!_appBar) return;
+            try
+            {
+                APPBARDATA abd = new APPBARDATA();
+                abd.cbSize = Marshal.SizeOf(typeof(APPBARDATA));
+                abd.hWnd = hwnd;
+                SHAppBarMessage(1, ref abd);
+            }
+            catch { }
+            _appBar = false;
+        }
+
         public static bool TrayRect(out Rectangle r)
         {
             r = Rectangle.Empty;
@@ -799,6 +994,7 @@ namespace DeskDock
         public string Label;
         public RunApp App;
         public bool IsExtra;
+        public bool IsStatus;
         public AppEntry Entry;
         public Bitmap Icon;
         public bool IsGrid;
@@ -856,6 +1052,20 @@ namespace DeskDock
         private long _hideSince;
         private bool _hiddenDrawn;
 
+        private struct Seg { public int Id; public float X; public float W; }
+        private const int HotId = 0x0DD1;
+        private readonly System.Windows.Forms.Timer _statusTimer = new System.Windows.Forms.Timer();
+        private readonly Font _fS1, _fS2, _fS3;
+        private NotifyIcon _notify;
+        private string _timeText = "", _dateText = "";
+        private bool _hasBattery, _charging, _muted, _imeCn;
+        private int _batPct = -1;
+        private int _net;
+        private float _vol = -1f;
+        private int _statusW;
+        private bool _summoned;
+        private long _summonTime;
+
         private int R(float v) { return (int)Math.Round(v * _s); }
 
         protected override CreateParams CreateParams
@@ -881,6 +1091,9 @@ namespace DeskDock
             _bottomGap = R(14);
             _iconPx = (int)(_baseSz * MaxScale * 1.1f);
             _labelFont = new Font("Microsoft YaHei UI", 13f * _s, FontStyle.Regular, GraphicsUnit.Pixel);
+            _fS1 = new Font("Microsoft YaHei UI", 17f * _s, FontStyle.Bold, GraphicsUnit.Pixel);
+            _fS2 = new Font("Microsoft YaHei UI", 13f * _s, FontStyle.Regular, GraphicsUnit.Pixel);
+            _fS3 = new Font("Microsoft YaHei UI", 11f * _s, FontStyle.Regular, GraphicsUnit.Pixel);
             _pinFile = Path.Combine(Native.DataDir, "pins.txt");
             Directory.CreateDirectory(Native.DataDir);
             FormBorderStyle = FormBorderStyle.None;
@@ -889,6 +1102,7 @@ namespace DeskDock
             StartPosition = FormStartPosition.Manual;
             AutoScaleMode = AutoScaleMode.None;
             AllowDrop = true;
+            RefreshStatus(false);
             LoadPins();
             Build();
             _tick.Interval = 15;
@@ -897,12 +1111,30 @@ namespace DeskDock
             _reload.Tick += delegate { _reload.Stop(); ReloadAll(); };
             _runTimer.Interval = 700;
             _runTimer.Tick += delegate { RefreshRunning(false); };
+            _statusTimer.Interval = 1000;
+            _statusTimer.Tick += delegate { RefreshStatus(true); };
             RebuildWatchers();
             SystemEvents.DisplaySettingsChanged += delegate { PlaceDockSoon(); };
         }
 
         protected override void OnPaintBackground(PaintEventArgs e) { }
         protected override void OnPaint(PaintEventArgs e) { }
+
+        protected override void OnHandleCreated(EventArgs e)
+        {
+            base.OnHandleCreated(e);
+            Native.RegisterHotKey(Handle, HotId, 0x3, (uint)Keys.D);
+        }
+
+        protected override void WndProc(ref Message m)
+        {
+            if (m.Msg == 0x0312 && m.WParam.ToInt32() == HotId)
+            {
+                ToggleSummon();
+                return;
+            }
+            base.WndProc(ref m);
+        }
 
         protected override void OnShown(EventArgs e)
         {
@@ -913,7 +1145,10 @@ namespace DeskDock
             PlaceDockSoon();
             RefreshRunning(true);
             _runTimer.Start();
+            _statusTimer.Start();
             _tick.Start();
+            MakeTray();
+            ApplyMode();
             if (ShotDir != null) StartShot();
         }
 
@@ -921,6 +1156,10 @@ namespace DeskDock
         {
             _tick.Stop();
             _runTimer.Stop();
+            _statusTimer.Stop();
+            Native.UnregisterHotKey(Handle, HotId);
+            Native.AppBarRemove(Handle);
+            if (_notify != null) { _notify.Visible = false; _notify.Dispose(); }
             Native.SetDesktopIconsVisible(true);
             Native.SetTaskbarAutoHide(false);
             base.OnFormClosed(e);
@@ -935,7 +1174,7 @@ namespace DeskDock
             {
                 PlaceDock();
                 count++;
-                if (count >= 3) { t.Stop(); t.Dispose(); }
+                if (count >= 3) { t.Stop(); t.Dispose(); ApplyMode(); }
             };
             t.Start();
         }
@@ -1007,6 +1246,13 @@ namespace DeskDock
                 it.Label = a.Label;
                 it.Icon = a.Exe != null ? Native.CachedIcon(a.Exe, _iconPx) : Native.WindowIcon(a.Wins[0].H, _iconPx);
                 _items.Add(it);
+            }
+            if (Settings.ShowStatus)
+            {
+                DockItem st = new DockItem();
+                st.IsStatus = true;
+                st.Label = "";
+                _items.Add(st);
             }
         }
 
@@ -1236,27 +1482,34 @@ namespace DeskDock
 
         // ---------- 布局 ----------
 
+        private float ItemW(DockItem it)
+        {
+            return it.IsStatus ? _statusW : _baseSz * it.Scale;
+        }
+
         private bool DivAfter(int i)
         {
             int n = _items.Count;
-            int p = _pins.Count;
-            if (n <= 1) return false;
+            if (i < 0 || i >= n - 1) return false;
             if (i == 0) return true;
-            return p > 0 && i == p && n > p + 1;
+            if (_items[i + 1].IsStatus) return true;
+            return _pins.Count > 0 && i == _pins.Count && _items[i + 1].IsExtra;
         }
 
         private int Dividers()
         {
-            int n = _items.Count;
-            int p = _pins.Count;
-            if (n <= 1) return 0;
-            return 1 + (p > 0 && n > p + 1 ? 1 : 0);
+            int c = 0;
+            for (int i = 0; i < _items.Count - 1; i++)
+                if (DivAfter(i)) c++;
+            return c;
         }
 
         private int BaseTotal()
         {
             int n = _items.Count;
-            return n * _baseSz + (n - 1) * _gap + Dividers() * _div;
+            int total = 0;
+            for (int i = 0; i < n; i++) total += _items[i].IsStatus ? _statusW : _baseSz;
+            return total + (n - 1) * _gap + Dividers() * _div;
         }
 
         private void PlaceDock()
@@ -1291,32 +1544,32 @@ namespace DeskDock
         private void ComputeTargets()
         {
             int n = _items.Count;
-            float start = (_w - BaseTotal()) / 2f;
-            float cx = start;
+            float cx = (_w - BaseTotal()) / 2f;
             float sigma = (_baseSz + _gap) * 0.95f;
             bool mag = _hover && !_dragging && !_menuOpen;
             float total = 0;
             for (int i = 0; i < n; i++)
             {
                 DockItem it = _items[i];
-                it.BaseC = cx + _baseSz / 2f;
-                cx += _baseSz + _gap;
+                float bw = it.IsStatus ? _statusW : _baseSz;
+                it.BaseC = cx + bw / 2f;
+                cx += bw + _gap;
                 if (DivAfter(i)) cx += _div;
                 float sc = 1f;
-                if (mag)
+                if (mag && !it.IsStatus)
                 {
                     float d = _mx - it.BaseC;
                     sc = 1f + (MaxScale - 1f) * (float)Math.Exp(-(d * d) / (2f * sigma * sigma));
                 }
                 it.TScale = sc;
-                total += _baseSz * sc;
+                total += bw * sc;
             }
             total += (n - 1) * _gap + Dividers() * _div;
             float x = (_w - total) / 2f;
             for (int i = 0; i < n; i++)
             {
                 DockItem it = _items[i];
-                float wd = _baseSz * it.TScale;
+                float wd = (it.IsStatus ? _statusW : _baseSz) * it.TScale;
                 it.TX = x + wd / 2f;
                 x += wd + _gap;
                 if (DivAfter(i)) x += _div;
@@ -1344,8 +1597,8 @@ namespace DeskDock
         {
             DockItem a = _items[0];
             DockItem b = _items[_items.Count - 1];
-            float left = a.X - _baseSz * a.Scale / 2f - _in;
-            float right = b.X + _baseSz * b.Scale / 2f + _in;
+            float left = a.X - ItemW(a) / 2f - _in;
+            float right = b.X + ItemW(b) / 2f + _in;
             float bottom = _h - _bottomGap;
             return new RectangleF(left, bottom - _pillH, right - left, _pillH);
         }
@@ -1360,8 +1613,9 @@ namespace DeskDock
 
         private RectangleF IconRect(DockItem it)
         {
-            float size = _baseSz * it.Scale;
             float bottom = _h - _bottomGap - _in;
+            if (it.IsStatus) return new RectangleF(it.X - _statusW / 2f, bottom - _baseSz, _statusW, _baseSz);
+            float size = _baseSz * it.Scale;
             return new RectangleF(it.X - size / 2f, bottom - size - BounceLift(it), size, size);
         }
 
@@ -1401,7 +1655,7 @@ namespace DeskDock
             return false;
         }
 
-        // 窗口把程序坞挡住时自动滑下去，鼠标碰到屏幕底边再滑出来；系统任务栏弹出时程序坞自动抬高
+        // 显示方式：0 始终显示，1 窗口挡住时自动隐藏，2 完全隐藏（快捷键、托盘图标、底部小条呼出）
         private void UpdateAutoHide()
         {
             Rectangle screen = Screen.PrimaryScreen.Bounds;
@@ -1420,18 +1674,40 @@ namespace DeskDock
                 _dirty = true;
             }
 
-            bool keep = !Settings.AutoHideDock || _launch != null || _menuOpen || _dragging || _downIdx >= 0 || _hover;
-            if (!keep)
-            {
-                RectangleF pill = PillRect();
-                int zoneTop = Top + (int)pill.Top - R(70);
-                Rectangle zone = new Rectangle(Left + (int)pill.Left - R(60), zoneTop, (int)pill.Width + R(120), screen.Bottom - zoneTop);
-                bool atEdge = c.Y >= screen.Bottom - 2;
-                bool onTray = lift > 0 && c.Y >= screen.Bottom - lift;
-                if (atEdge || onTray || (_slide < 0.5f && zone.Contains(c))) keep = true;
-                else if (!Overlaps()) keep = true;
-            }
             long now = _clock.ElapsedMilliseconds;
+            int mode = Settings.DockMode;
+            RectangleF pill = PillRect();
+            int zoneTop = Top + (int)pill.Top - R(70);
+            Rectangle zone = new Rectangle(Left + (int)pill.Left - R(60), zoneTop, (int)pill.Width + R(120), screen.Bottom - zoneTop);
+            bool interacting = _launch != null || _menuOpen || _dragging || _downIdx >= 0;
+            bool inZone = _slide < 0.5f && zone.Contains(c);
+
+            if (_summoned)
+            {
+                if (inZone || interacting) _summonTime = now;
+                else if (now - _summonTime > 2500) _summoned = false;
+            }
+
+            bool keep;
+            if (mode == 0)
+            {
+                keep = true;
+            }
+            else if (mode == 2)
+            {
+                keep = _summoned || interacting;
+            }
+            else
+            {
+                keep = _summoned || interacting || _hover;
+                if (!keep)
+                {
+                    bool atEdge = c.Y >= screen.Bottom - 2;
+                    bool onTray = lift > 0 && c.Y >= screen.Bottom - lift;
+                    if (atEdge || onTray || inZone) keep = true;
+                    else if (!Overlaps()) keep = true;
+                }
+            }
             if (keep) _hideSince = 0;
             else if (_hideSince == 0) _hideSince = now;
             float target = (!keep && now - _hideSince > 450) ? 1f : 0f;
@@ -1446,6 +1722,392 @@ namespace DeskDock
                 _slide = target;
                 _dirty = true;
             }
+        }
+
+        private void Summon()
+        {
+            _summoned = true;
+            _summonTime = _clock.ElapsedMilliseconds;
+            _hideSince = 0;
+            _dirty = true;
+        }
+
+        private void ToggleSummon()
+        {
+            if (Settings.DockMode == 2 && _summoned && _slide < 0.5f)
+            {
+                _summoned = false;
+                _hideSince = _clock.ElapsedMilliseconds - 1000;
+            }
+            else
+            {
+                Summon();
+            }
+        }
+
+        // 完全隐藏时，点完一个图标就收回去
+        private void AfterAction()
+        {
+            if (Settings.DockMode == 2)
+            {
+                _summoned = false;
+                _hideSince = _clock.ElapsedMilliseconds - 1000;
+            }
+        }
+
+        private void SetMode(int mode)
+        {
+            Settings.DockMode = mode;
+            Settings.Save();
+            ApplyMode();
+            if (mode == 2) Summon();
+        }
+
+        private void ApplyMode()
+        {
+            if (!IsHandleCreated) return;
+            if (Settings.DockMode == 0) Native.AppBarSet(Handle, Screen.PrimaryScreen.Bounds, _pillH + _bottomGap + R(14));
+            else Native.AppBarRemove(Handle);
+            if (Settings.DockMode != 2) _summoned = false;
+            _hiddenDrawn = false;
+            _dirty = true;
+        }
+
+        private RectangleF HandleRect()
+        {
+            float w = R(120);
+            float h = R(9);
+            return new RectangleF((_w - w) / 2f, _h - R(14), w, h);
+        }
+
+        private void MakeTray()
+        {
+            try
+            {
+                _notify = new NotifyIcon();
+                _notify.Icon = MakeTrayIcon();
+                _notify.Text = "DeskDock";
+                _notify.MouseUp += delegate(object sender, MouseEventArgs e)
+                {
+                    if (e.Button == MouseButtons.Left) ToggleSummon();
+                    else if (e.Button == MouseButtons.Right) ShowTrayMenu();
+                };
+                _notify.Visible = true;
+            }
+            catch { }
+        }
+
+        private Icon MakeTrayIcon()
+        {
+            using (Bitmap b = new Bitmap(32, 32, PixelFormat.Format32bppPArgb))
+            {
+                using (Graphics g = Graphics.FromImage(b))
+                {
+                    g.SmoothingMode = SmoothingMode.AntiAlias;
+                    g.Clear(Color.Transparent);
+                    using (GraphicsPath p = Gfx.Round(1, 1, 30, 30, 8))
+                    using (LinearGradientBrush lb = new LinearGradientBrush(new Rectangle(0, 0, 32, 32), Color.FromArgb(104, 124, 255), Color.FromArgb(58, 66, 196), 90f))
+                        g.FillPath(lb, p);
+                    using (SolidBrush w = new SolidBrush(Color.White))
+                        for (int y = 0; y < 3; y++)
+                            for (int x = 0; x < 3; x++)
+                                g.FillEllipse(w, 7 + x * 7, 7 + y * 7, 4, 4);
+                }
+                IntPtr h = b.GetHicon();
+                Icon ic = (Icon)Icon.FromHandle(h).Clone();
+                Native.DestroyIcon(h);
+                return ic;
+            }
+        }
+
+        private void ShowTrayMenu()
+        {
+            ContextMenuStrip m = BuildMenu(-1);
+            _menuOpen = true;
+            m.Closed += delegate { _menuOpen = false; _dirty = true; };
+            Native.Activate(Handle);
+            m.Show(Control.MousePosition);
+        }
+
+        // ---------- 状态区：输入法、网络、音量、电池、时间 ----------
+
+        private int SegW(int id)
+        {
+            switch (id)
+            {
+                case 0: return R(32);
+                case 1: return R(30);
+                case 2: return R(30);
+                case 3: return R(76);
+                default: return R(70);
+            }
+        }
+
+        private int[] SegIds()
+        {
+            return _hasBattery ? new int[] { 0, 1, 2, 3, 4 } : new int[] { 0, 1, 2, 4 };
+        }
+
+        private void UpdateStatusMetrics()
+        {
+            int[] ids = SegIds();
+            int w = R(8);
+            for (int i = 0; i < ids.Length; i++) w += SegW(ids[i]) + (i > 0 ? R(4) : 0);
+            _statusW = w;
+        }
+
+        private List<Seg> Segs(float left)
+        {
+            List<Seg> list = new List<Seg>();
+            int[] ids = SegIds();
+            float x = left + R(4);
+            for (int i = 0; i < ids.Length; i++)
+            {
+                Seg sg = new Seg();
+                sg.Id = ids[i];
+                sg.X = x;
+                sg.W = SegW(ids[i]);
+                list.Add(sg);
+                x += sg.W + R(4);
+            }
+            return list;
+        }
+
+        private DockItem StatusItem()
+        {
+            if (_items.Count > 0 && _items[_items.Count - 1].IsStatus) return _items[_items.Count - 1];
+            return null;
+        }
+
+        private int SegAt(float x)
+        {
+            DockItem st = StatusItem();
+            if (st == null) return -1;
+            List<Seg> segs = Segs(IconRect(st).Left);
+            for (int i = 0; i < segs.Count; i++)
+                if (x >= segs[i].X - R(2) && x <= segs[i].X + segs[i].W + R(2)) return segs[i].Id;
+            return -1;
+        }
+
+        private void RefreshStatus(bool live)
+        {
+            bool ch = false;
+            bool structure = false;
+            DateTime now = DateTime.Now;
+            string t = now.ToString("H:mm");
+            string d = now.ToString("M/d");
+            if (t != _timeText || d != _dateText) { _timeText = t; _dateText = d; ch = true; }
+            try
+            {
+                PowerStatus ps = SystemInformation.PowerStatus;
+                bool has = (ps.BatteryChargeStatus & BatteryChargeStatus.NoSystemBattery) == 0 && ps.BatteryLifePercent <= 1.0f;
+                int pct = has ? (int)Math.Round(ps.BatteryLifePercent * 100f) : -1;
+                bool chg = ps.PowerLineStatus == PowerLineStatus.Online;
+                if (has != _hasBattery) { _hasBattery = has; structure = true; }
+                if (pct != _batPct || chg != _charging) { _batPct = pct; _charging = chg; ch = true; }
+            }
+            catch { }
+            try
+            {
+                int net = 0;
+                bool wifi = false;
+                bool wired = false;
+                NetworkInterface[] nics = NetworkInterface.GetAllNetworkInterfaces();
+                for (int i = 0; i < nics.Length; i++)
+                {
+                    NetworkInterface n = nics[i];
+                    if (n.OperationalStatus != OperationalStatus.Up) continue;
+                    if (n.NetworkInterfaceType == NetworkInterfaceType.Wireless80211) wifi = true;
+                    else if (n.NetworkInterfaceType == NetworkInterfaceType.Ethernet)
+                    {
+                        string nm = (n.Name + " " + n.Description).ToLowerInvariant();
+                        if (nm.IndexOf("vethernet") < 0 && nm.IndexOf("virtual") < 0 && nm.IndexOf("tap") < 0 && nm.IndexOf("wintun") < 0
+                            && nm.IndexOf("meta") < 0 && nm.IndexOf("clash") < 0 && nm.IndexOf("vpn") < 0 && nm.IndexOf("tailscale") < 0 && nm.IndexOf("hyper-v") < 0)
+                            wired = true;
+                    }
+                }
+                net = wifi ? 1 : (wired ? 2 : 0);
+                if (net != _net) { _net = net; ch = true; }
+            }
+            catch { }
+            float v;
+            bool mu;
+            if (Audio.Get(out v, out mu))
+            {
+                if (Math.Abs(v - _vol) > 0.004f || mu != _muted) { _vol = v; _muted = mu; ch = true; }
+            }
+            int ime = Native.ImeMode(_lastFg);
+            if (ime >= 0 && (ime == 1) != _imeCn) { _imeCn = ime == 1; ch = true; }
+
+            if (structure)
+            {
+                UpdateStatusMetrics();
+                if (live) PlaceDock();
+            }
+            else if (!live && _statusW == 0)
+            {
+                UpdateStatusMetrics();
+            }
+            else if (ch)
+            {
+                _dirty = true;
+            }
+        }
+
+        private string StatusLabel(int id)
+        {
+            switch (id)
+            {
+                case 0: return "输入法：" + (_imeCn ? "中文" : "英文") + "（点击切换）";
+                case 1: return _net == 1 ? "Wi-Fi 已连接（点击打开快速设置）" : (_net == 2 ? "有线网络已连接" : "未连接网络");
+                case 2: return "音量 " + (_muted ? "静音" : (int)Math.Round(_vol * 100f) + "%") + "（滚轮调节）";
+                case 3: return "电池 " + _batPct + "%" + (_charging ? "，已接通电源" : "");
+                case 4: return DateTime.Now.ToString("yyyy年M月d日 dddd") + "（点击打开通知和日历）";
+            }
+            return "";
+        }
+
+        private void StatusClick(int id)
+        {
+            switch (id)
+            {
+                case 0:
+                    if (!Native.ImeToggle(_lastFg)) Native.KeyChord(0x5B, 0x20);
+                    RefreshStatus(true);
+                    break;
+                case 1:
+                case 2:
+                case 3:
+                    Native.KeyChord(0x5B, 0x41);
+                    break;
+                case 4:
+                    Native.KeyChord(0x5B, 0x4E);
+                    break;
+            }
+        }
+
+        protected override void OnMouseWheel(MouseEventArgs e)
+        {
+            int idx = HitItem(e.Location);
+            if (idx >= 0 && _items[idx].IsStatus && SegAt(e.X) == 2)
+            {
+                float v = Math.Max(0f, Math.Min(1f, (_vol < 0 ? 0.5f : _vol) + (e.Delta > 0 ? 0.05f : -0.05f)));
+                Audio.Set(v);
+                RefreshStatus(true);
+            }
+            base.OnMouseWheel(e);
+        }
+
+        private void DrawText(Graphics g, string text, Font font, RectangleF rect, Color color, StringAlignment align)
+        {
+            using (SolidBrush br = new SolidBrush(color))
+            using (StringFormat sf = new StringFormat())
+            {
+                sf.Alignment = align;
+                sf.LineAlignment = StringAlignment.Center;
+                sf.FormatFlags = StringFormatFlags.NoWrap;
+                g.DrawString(text, font, br, rect, sf);
+            }
+        }
+
+        private void DrawStatus(Graphics g, RectangleF r, int hot)
+        {
+            List<Seg> segs = Segs(r.Left);
+            Color ink = Color.FromArgb(238, 255, 255, 255);
+            using (Pen pen = new Pen(ink, Math.Max(1.6f, 1.7f * _s)))
+            {
+                pen.StartCap = LineCap.Round;
+                pen.EndCap = LineCap.Round;
+                pen.LineJoin = LineJoin.Round;
+                for (int k = 0; k < segs.Count; k++)
+                {
+                    Seg sg = segs[k];
+                    RectangleF sr = new RectangleF(sg.X, r.Y, sg.W, r.Height);
+                    float cx = sr.X + sr.Width / 2f;
+                    float cy = sr.Y + sr.Height / 2f;
+                    if (sg.Id == hot) Gfx.Fill(g, Color.FromArgb(40, 255, 255, 255), new RectangleF(sr.X, sr.Y + R(2), sr.Width, sr.Height - R(4)), R(11));
+                    switch (sg.Id)
+                    {
+                        case 0:
+                            DrawText(g, _imeCn ? "中" : "英", _fS1, sr, ink, StringAlignment.Center);
+                            break;
+                        case 1:
+                            DrawWifi(g, pen.Width, cx, cy);
+                            break;
+                        case 2:
+                            DrawVolume(g, pen, cx, cy);
+                            break;
+                        case 3:
+                            DrawBattery(g, pen.Width, sr);
+                            break;
+                        default:
+                            DrawText(g, _timeText, _fS1, new RectangleF(sr.X, cy - R(22), sr.Width, R(21)), ink, StringAlignment.Center);
+                            DrawText(g, _dateText, _fS3, new RectangleF(sr.X, cy - R(1), sr.Width, R(16)), Color.FromArgb(190, 255, 255, 255), StringAlignment.Center);
+                            break;
+                    }
+                }
+            }
+        }
+
+        private void DrawWifi(Graphics g, float width, float cx, float cy)
+        {
+            Color c = _net == 0 ? Color.FromArgb(130, 255, 255, 255) : Color.FromArgb(238, 255, 255, 255);
+            using (Pen p = new Pen(c, width))
+            using (SolidBrush b = new SolidBrush(c))
+            {
+                p.StartCap = LineCap.Round;
+                p.EndCap = LineCap.Round;
+                if (_net == 2)
+                {
+                    g.DrawRectangle(p, cx - R(9), cy - R(9), R(18), R(12));
+                    g.DrawLine(p, cx, cy + R(3), cx, cy + R(8));
+                    g.DrawLine(p, cx - R(5), cy + R(8), cx + R(5), cy + R(8));
+                    return;
+                }
+                float by = cy + R(8);
+                float[] rad = { R(6), R(11), R(16) };
+                for (int i = 0; i < rad.Length; i++)
+                    g.DrawArc(p, cx - rad[i], by - rad[i], rad[i] * 2, rad[i] * 2, 225, 90);
+                g.FillEllipse(b, cx - R(2), by - R(2), R(4), R(4));
+                if (_net == 0) g.DrawLine(p, cx - R(11), cy - R(11), cx + R(11), cy + R(9));
+            }
+        }
+
+        private void DrawVolume(Graphics g, Pen pen, float cx, float cy)
+        {
+            float x0 = cx - R(11);
+            PointF[] sp = {
+                new PointF(x0, cy - R(4)), new PointF(x0 + R(5), cy - R(4)), new PointF(x0 + R(11), cy - R(9)),
+                new PointF(x0 + R(11), cy + R(9)), new PointF(x0 + R(5), cy + R(4)), new PointF(x0, cy + R(4))
+            };
+            g.DrawPolygon(pen, sp);
+            if (_muted || _vol == 0f)
+            {
+                g.DrawLine(pen, x0 + R(15), cy - R(5), x0 + R(23), cy + R(5));
+                g.DrawLine(pen, x0 + R(23), cy - R(5), x0 + R(15), cy + R(5));
+            }
+            else
+            {
+                g.DrawArc(pen, x0 + R(6), cy - R(5), R(10), R(10), -60, 120);
+                if (_vol > 0.45f) g.DrawArc(pen, x0 + R(2), cy - R(9), R(18), R(18), -60, 120);
+            }
+        }
+
+        private void DrawBattery(Graphics g, float width, RectangleF sr)
+        {
+            Color ink = Color.FromArgb(238, 255, 255, 255);
+            float bw = R(24);
+            float bh = R(12);
+            float bx = sr.X + R(5);
+            float by = sr.Y + (sr.Height - bh) / 2f;
+            Gfx.Stroke(g, ink, new RectangleF(bx, by, bw, bh), R(3), width);
+            Gfx.Fill(g, ink, new RectangleF(bx + bw + R(1.5f), by + R(3.5f), R(2.5f), bh - R(7)), R(1));
+            int pct = Math.Max(0, Math.Min(100, _batPct));
+            Color fc = _charging ? Color.FromArgb(255, 70, 210, 110) : (pct <= 20 ? Color.FromArgb(255, 255, 92, 92) : ink);
+            float fw = (bw - R(4)) * pct / 100f;
+            Gfx.Fill(g, fc, new RectangleF(bx + R(2), by + R(2), Math.Max(R(2), fw), bh - R(4)), R(1.5f));
+            float tx = bx + bw + R(7);
+            DrawText(g, pct + "%", _fS2, new RectangleF(tx, sr.Y, sr.Right - tx, sr.Height), ink, StringAlignment.Near);
         }
 
         private void UpdateHover()
@@ -1534,6 +2196,11 @@ namespace DeskDock
             for (int i = 0; i < _items.Count; i++)
             {
                 if (_dragging && i == _downIdx) continue;
+                if (_items[i].IsStatus)
+                {
+                    DrawStatus(g, IconRect(_items[i]), _hoverIdx == i ? SegAt(_mx) : -1);
+                    continue;
+                }
                 DrawItem(g, _items[i], IconRect(_items[i]), 1f);
                 if (_items[i].App != null) DrawDot(g, _items[i], pill);
             }
@@ -1549,7 +2216,23 @@ namespace DeskDock
             {
                 DockItem it = _items[_hoverIdx];
                 RectangleF r = IconRect(it);
-                DrawLabel(g, it.Label ?? "", r.Left + r.Width / 2f, r.Top - R(8), false);
+                if (it.IsStatus)
+                {
+                    int seg = SegAt(_mx);
+                    if (seg >= 0) DrawLabel(g, StatusLabel(seg), Math.Max(r.Left + R(60), Math.Min(r.Right - R(60), _mx)), r.Top - R(10), false);
+                }
+                else
+                {
+                    DrawLabel(g, it.Label ?? "", r.Left + r.Width / 2f, r.Top - R(8), false);
+                }
+            }
+
+            g.ResetTransform();
+            if (Settings.DockMode == 2 && _slide > 0.5f)
+            {
+                RectangleF hr = HandleRect();
+                Gfx.Fill(g, Color.FromArgb(170, 24, 28, 40), hr, hr.Height / 2f);
+                Gfx.Stroke(g, Color.FromArgb(150, 255, 255, 255), new RectangleF(hr.X + 0.5f, hr.Y + 0.5f, hr.Width - 1, hr.Height - 1), hr.Height / 2f, 1f);
             }
         }
 
@@ -1665,6 +2348,12 @@ namespace DeskDock
 
         protected override void OnMouseUp(MouseEventArgs e)
         {
+            if (e.Button == MouseButtons.Left && _slide > 0.5f)
+            {
+                if (Settings.DockMode == 2 && HandleRect().Contains(e.Location)) Summon();
+                base.OnMouseUp(e);
+                return;
+            }
             if (e.Button == MouseButtons.Left)
             {
                 int idx = _downIdx;
@@ -1692,12 +2381,14 @@ namespace DeskDock
                 {
                     DockItem it = _items[idx];
                     if (it.IsGrid) ToggleLaunchpad();
+                    else if (it.IsStatus) StatusClick(SegAt(e.X));
                     else if (it.App != null && it.App.Wins.Count > 0) ActivateApp(it.App);
                     else if (it.Entry != null)
                     {
                         it.BounceAt = _clock.ElapsedMilliseconds;
                         Catalog.Open(it.Entry);
                     }
+                    AfterAction();
                 }
             }
             else if (e.Button == MouseButtons.Right)
@@ -1733,10 +2424,33 @@ namespace DeskDock
 
         private void ShowMenu(Point where)
         {
-            int idx = HitItem(where);
+            ContextMenuStrip m = BuildMenu(HitItem(where));
+            _menuOpen = true;
+            _hover = false;
+            m.Closed += delegate { _menuOpen = false; _dirty = true; };
+            m.Show(this, where);
+        }
+
+        private void OpenSetting(string uri)
+        {
+            try { Process.Start(uri); }
+            catch { }
+        }
+
+        private ContextMenuStrip BuildMenu(int idx)
+        {
             ContextMenuStrip m = new ContextMenuStrip();
             m.Font = new Font("Microsoft YaHei UI", 9f);
-            if (idx > 0)
+            if (idx > 0 && idx < _items.Count && _items[idx].IsStatus)
+            {
+                m.Items.Add(_muted ? "取消静音" : "静音", null, delegate { Audio.ToggleMute(); RefreshStatus(true); });
+                m.Items.Add("声音设置", null, delegate { OpenSetting("ms-settings:sound"); });
+                m.Items.Add("网络设置", null, delegate { OpenSetting("ms-settings:network"); });
+                m.Items.Add("日期和时间设置", null, delegate { OpenSetting("ms-settings:dateandtime"); });
+                m.Items.Add("切换输入法（Win+空格）", null, delegate { Native.KeyChord(0x5B, 0x20); });
+                m.Items.Add(new ToolStripSeparator());
+            }
+            else if (idx > 0 && idx < _items.Count)
             {
                 AppEntry entry = _items[idx].Entry;
                 RunApp app = _items[idx].App;
@@ -1780,18 +2494,36 @@ namespace DeskDock
             m.Items.Add("添加程序或文件…", null, delegate { AddByDialog(false); });
             m.Items.Add("添加文件夹…", null, delegate { AddByDialog(true); });
             m.Items.Add(new ToolStripSeparator());
+
+            ToolStripMenuItem modeMenu = new ToolStripMenuItem("程序坞显示方式");
+            string[] names = { "始终显示（预留屏幕底部）", "自动隐藏（窗口挡住时）", "完全隐藏（手动呼出）" };
+            for (int k = 0; k < names.Length; k++)
+            {
+                int mode = k;
+                ToolStripMenuItem mi = new ToolStripMenuItem(names[k]);
+                mi.Checked = Settings.DockMode == k;
+                mi.Click += delegate { SetMode(mode); };
+                modeMenu.DropDownItems.Add(mi);
+            }
+            modeMenu.DropDownItems.Add(new ToolStripSeparator());
+            ToolStripMenuItem hint = new ToolStripMenuItem("呼出：Ctrl+Alt+D、托盘图标或底部小条");
+            hint.Enabled = false;
+            modeMenu.DropDownItems.Add(hint);
+            m.Items.Add(modeMenu);
+
+            ToolStripMenuItem status = new ToolStripMenuItem("显示状态区（时间、网络、音量、电池、输入法）");
+            status.Checked = Settings.ShowStatus;
+            status.Click += delegate { Settings.ShowStatus = !Settings.ShowStatus; Settings.Save(); ForceRebuild(); };
+            m.Items.Add(status);
+
             ToolStripMenuItem icons = new ToolStripMenuItem("隐藏桌面图标");
             icons.Checked = _iconsHidden;
             icons.Click += delegate { _iconsHidden = !_iconsHidden; Native.SetDesktopIconsVisible(!_iconsHidden); };
             m.Items.Add(icons);
-            ToolStripMenuItem bar = new ToolStripMenuItem("自动隐藏任务栏");
+            ToolStripMenuItem bar = new ToolStripMenuItem("自动隐藏系统任务栏");
             bar.Checked = _taskbarHidden;
             bar.Click += delegate { _taskbarHidden = !_taskbarHidden; Native.SetTaskbarAutoHide(_taskbarHidden); PlaceDockSoon(); };
             m.Items.Add(bar);
-            ToolStripMenuItem hide = new ToolStripMenuItem("窗口挡住时自动隐藏程序坞");
-            hide.Checked = Settings.AutoHideDock;
-            hide.Click += delegate { Settings.AutoHideDock = !Settings.AutoHideDock; Settings.Save(); };
-            m.Items.Add(hide);
             ToolStripMenuItem start = new ToolStripMenuItem("全部软件里包含开始菜单程序");
             start.Checked = Settings.StartMenu;
             start.Click += delegate { Settings.StartMenu = !Settings.StartMenu; Settings.Save(); RebuildWatchers(); ReloadAll(); };
@@ -1799,10 +2531,7 @@ namespace DeskDock
             m.Items.Add("刷新", null, delegate { ReloadAll(); });
             m.Items.Add(new ToolStripSeparator());
             m.Items.Add("退出程序坞", null, delegate { Close(); });
-            _menuOpen = true;
-            _hover = false;
-            m.Closed += delegate { _menuOpen = false; _dirty = true; };
-            m.Show(this, where);
+            return m;
         }
 
         private void AddByDialog(bool folder)
