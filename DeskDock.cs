@@ -7,6 +7,7 @@ using System.Drawing.Imaging;
 using System.Drawing.Text;
 using System.IO;
 using System.Net.NetworkInformation;
+using System.Security.Cryptography;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
@@ -98,9 +99,6 @@ namespace DeskDock
         public static int DockMode = 1;
         public static bool ShowStatus = true;
         public static int Hotkey = 0;
-        public static bool WallOn;
-        public static string WallPath = "";
-        public static bool WallPauseBattery = true;
 
         private static string FilePath { get { return System.IO.Path.Combine(Native.DataDir, "settings.txt"); } }
 
@@ -123,9 +121,6 @@ namespace DeskDock
                         case "dockmode": if (int.TryParse(v, out n) && n >= 0 && n <= 2) DockMode = n; break;
                         case "status": ShowStatus = v == "1"; break;
                         case "hotkey": if (int.TryParse(v, out n) && n >= 0 && n < 7) Hotkey = n; break;
-                        case "wallon": WallOn = v == "1"; break;
-                        case "wallpath": WallPath = v; break;
-                        case "wallbatt": WallPauseBattery = v == "1"; break;
                     }
                 }
             }
@@ -140,10 +135,7 @@ namespace DeskDock
                     "startmenu=" + (StartMenu ? "1" : "0"),
                     "dockmode=" + DockMode,
                     "status=" + (ShowStatus ? "1" : "0"),
-                    "hotkey=" + Hotkey,
-                    "wallon=" + (WallOn ? "1" : "0"),
-                    "wallpath=" + WallPath,
-                    "wallbatt=" + (WallPauseBattery ? "1" : "0")
+                    "hotkey=" + Hotkey
                 });
             }
             catch { }
@@ -903,48 +895,6 @@ namespace DeskDock
             }
         }
 
-        // ---- 动态壁纸挂到桌面图标后面 ----
-        [DllImport("user32.dll")] private static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int cx, int cy, uint flags);
-
-        public static bool WallpaperHost(out IntPtr parent, out IntPtr defView)
-        {
-            parent = IntPtr.Zero;
-            defView = IntPtr.Zero;
-            IntPtr progman = FindWindow("Progman", null);
-            if (progman == IntPtr.Zero) return false;
-            IntPtr res;
-            SendMessageTimeout(progman, 0x052C, (IntPtr)0xD, (IntPtr)1, 0, 1000, out res);
-            SendMessageTimeout(progman, 0x052C, IntPtr.Zero, IntPtr.Zero, 0, 1000, out res);
-            // Win11 24H2 起：WorkerW 和桌面图标层都是 Progman 的子窗口
-            IntPtr dvChild = FindWindowEx(progman, IntPtr.Zero, "SHELLDLL_DefView", null);
-            IntPtr wChild = FindWindowEx(progman, IntPtr.Zero, "WorkerW", null);
-            if (dvChild != IntPtr.Zero && wChild != IntPtr.Zero)
-            {
-                parent = progman;
-                defView = dvChild;
-                return true;
-            }
-            // 旧结构：桌面图标层所在 WorkerW 后面的那个 WorkerW
-            IntPtr target = IntPtr.Zero;
-            EnumWindows(delegate(IntPtr h, IntPtr l)
-            {
-                if (FindWindowEx(h, IntPtr.Zero, "SHELLDLL_DefView", null) != IntPtr.Zero)
-                {
-                    target = FindWindowEx(IntPtr.Zero, h, "WorkerW", null);
-                    return false;
-                }
-                return true;
-            }, IntPtr.Zero);
-            if (target == IntPtr.Zero) return false;
-            parent = target;
-            return true;
-        }
-
-        public static void PlaceBelow(IntPtr hwnd, IntPtr after)
-        {
-            SetWindowPos(hwnd, after, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010);
-        }
-
         // ---- 开机自启 ----
         public static string StartupLnk
         {
@@ -1058,10 +1008,60 @@ namespace DeskDock
             string key = size + "|" + path;
             Bitmap bmp;
             if (IconCache.TryGetValue(key, out bmp)) return bmp;
-            try { bmp = LoadIcon(path, size); }
-            catch { bmp = null; }
+            string disk = DiskIconFile(path, size);
+            bmp = LoadDiskIcon(disk, size);
+            if (bmp == null)
+            {
+                try { bmp = LoadIcon(path, size); }
+                catch { bmp = null; }
+                if (bmp != null) SaveDiskIcon(disk, bmp);
+            }
             IconCache[key] = bmp;
             return bmp;
+        }
+
+        // 图标缓存到磁盘：开机自启时不用再向系统逐个提取，几毫秒就能读完
+        private static string DiskIconFile(string path, int size)
+        {
+            DateTime t;
+            try { t = File.GetLastWriteTimeUtc(path); }
+            catch { t = DateTime.MinValue; }
+            using (MD5 md5 = MD5.Create())
+            {
+                byte[] h = md5.ComputeHash(Encoding.UTF8.GetBytes(path.ToLowerInvariant() + "|" + size + "|" + t.Ticks));
+                return System.IO.Path.Combine(DataDir, "iconcache", BitConverter.ToString(h).Replace("-", "") + ".png");
+            }
+        }
+
+        private static Bitmap LoadDiskIcon(string file, int size)
+        {
+            try
+            {
+                if (!File.Exists(file)) return null;
+                if (File.GetLastWriteTimeUtc(file) < DateTime.UtcNow.AddDays(-14)) return null;
+                using (FileStream fs = File.OpenRead(file))
+                using (Image img = Image.FromStream(fs))
+                {
+                    Bitmap bmp = new Bitmap(size, size, PixelFormat.Format32bppPArgb);
+                    using (Graphics g = Graphics.FromImage(bmp))
+                    {
+                        g.Clear(Color.Transparent);
+                        g.DrawImage(img, new Rectangle(0, 0, size, size));
+                    }
+                    return bmp;
+                }
+            }
+            catch { return null; }
+        }
+
+        private static void SaveDiskIcon(string file, Bitmap bmp)
+        {
+            try
+            {
+                Directory.CreateDirectory(System.IO.Path.GetDirectoryName(file));
+                bmp.Save(file, ImageFormat.Png);
+            }
+            catch { }
         }
 
         public static Bitmap LoadIcon(string path, int size)
@@ -1293,83 +1293,6 @@ namespace DeskDock
         }
     }
 
-    // 动态壁纸：用 WPF 的 MediaElement 播放视频，挂到桌面图标层后面
-    internal sealed class LiveWallpaper
-    {
-        private System.Windows.Interop.HwndSource _src;
-        private System.Windows.Controls.MediaElement _me;
-        public string Error;
-
-        public bool Running { get { return _src != null; } }
-
-        public bool Start(string path)
-        {
-            Stop();
-            Error = null;
-            try
-            {
-                if (!File.Exists(path)) { Error = "找不到视频文件"; return false; }
-                IntPtr parent;
-                IntPtr defView;
-                if (!Native.WallpaperHost(out parent, out defView)) { Error = "找不到桌面窗口"; return false; }
-                Rectangle scr = Screen.PrimaryScreen.Bounds;
-                Rectangle virt = SystemInformation.VirtualScreen;
-                System.Windows.Interop.HwndSourceParameters ps = new System.Windows.Interop.HwndSourceParameters("DeskDockWallpaper");
-                ps.WindowStyle = 0x56000000;
-                ps.ParentWindow = parent;
-                ps.PositionX = scr.X - virt.X;
-                ps.PositionY = scr.Y - virt.Y;
-                ps.Width = scr.Width;
-                ps.Height = scr.Height;
-                _src = new System.Windows.Interop.HwndSource(ps);
-                _me = new System.Windows.Controls.MediaElement();
-                _me.LoadedBehavior = System.Windows.Controls.MediaState.Manual;
-                _me.UnloadedBehavior = System.Windows.Controls.MediaState.Manual;
-                _me.Stretch = System.Windows.Media.Stretch.UniformToFill;
-                _me.IsMuted = true;
-                _me.MediaEnded += delegate { _me.Position = TimeSpan.Zero; _me.Play(); };
-                _me.MediaFailed += delegate(object sender, System.Windows.ExceptionRoutedEventArgs e)
-                {
-                    Error = e.ErrorException == null ? "无法播放" : e.ErrorException.Message;
-                };
-                _me.Source = new Uri(path);
-                _src.RootVisual = _me;
-                if (defView != IntPtr.Zero) Native.PlaceBelow(_src.Handle, defView);
-                _me.Play();
-                return true;
-            }
-            catch (Exception ex)
-            {
-                Error = ex.Message;
-                Stop();
-                return false;
-            }
-        }
-
-        public void SetPaused(bool paused)
-        {
-            if (_me == null) return;
-            try
-            {
-                if (paused) _me.Pause();
-                else _me.Play();
-            }
-            catch { }
-        }
-
-        public void Stop()
-        {
-            try
-            {
-                if (_me != null) { _me.Stop(); _me.Source = null; }
-                if (_src != null) _src.Dispose();
-            }
-            catch { }
-            _me = null;
-            _src = null;
-        }
-    }
-
     // ===================== 底部程序坞 =====================
 
     internal sealed class RunWin
@@ -1455,8 +1378,6 @@ namespace DeskDock
         private long _hideSince;
         private bool _hiddenDrawn;
         private bool _firstFrame = true;
-        private readonly LiveWallpaper _wall = new LiveWallpaper();
-        private bool _wallPaused;
 
         private struct Seg { public int Id; public float X; public float W; }
         private const int HotId = 0x0DD1;
@@ -1592,10 +1513,7 @@ namespace DeskDock
             MakeTray();
             ApplyMode();
             Program.Mark("tray + mode applied");
-            System.Windows.Forms.Timer wt = new System.Windows.Forms.Timer();
-            wt.Interval = ShotDir != null ? 400 : 1200;
-            wt.Tick += delegate { wt.Stop(); wt.Dispose(); StartWallpaper(); };
-            wt.Start();
+
             if (ShotDir != null) StartShot();
         }
 
@@ -1604,7 +1522,6 @@ namespace DeskDock
             _tick.Stop();
             _runTimer.Stop();
             _statusTimer.Stop();
-            _wall.Stop();
             Native.UnregisterHotKey(Handle, HotId);
             Native.AppBarRemove(Handle);
             if (_notify != null) { _notify.Visible = false; _notify.Dispose(); }
@@ -1639,7 +1556,7 @@ namespace DeskDock
                 {
                     string path = lines[i].Trim();
                     if (path.Length == 0 || !File.Exists(path) && !Directory.Exists(path)) continue;
-                    _pins.Add(Catalog.MakeEntry(path));
+                    _pins.Add(Catalog.MakeEntry(path, false));
                 }
                 return;
             }
@@ -1701,65 +1618,6 @@ namespace DeskDock
                 st.IsStatus = true;
                 st.Label = "";
                 _items.Add(st);
-            }
-        }
-
-        private void StartWallpaper()
-        {
-            if (!Settings.WallOn || string.IsNullOrEmpty(Settings.WallPath)) return;
-            bool ok = _wall.Start(Settings.WallPath);
-            Program.Mark("live wallpaper " + (ok ? "started" : "FAILED: " + _wall.Error));
-            Program.Flush();
-            _wallPaused = false;
-            UpdateWallPause();
-        }
-
-        // 有窗口把整个屏幕盖住，或者用电池时，暂停视频省电
-        private void UpdateWallPause()
-        {
-            if (!_wall.Running) return;
-            bool pause = false;
-            Rectangle scr = Screen.PrimaryScreen.Bounds;
-            long area = (long)scr.Width * scr.Height;
-            for (int i = 0; i < _wins.Count && !pause; i++)
-            {
-                if (_wins[i].Min) continue;
-                Rectangle r = Rectangle.Intersect(_wins[i].Rect, scr);
-                if ((long)r.Width * r.Height >= area * 0.9) pause = true;
-            }
-            if (!pause && Settings.WallPauseBattery)
-            {
-                try { pause = SystemInformation.PowerStatus.PowerLineStatus == PowerLineStatus.Offline; }
-                catch { }
-            }
-            if (pause != _wallPaused)
-            {
-                _wallPaused = pause;
-                _wall.SetPaused(pause);
-            }
-        }
-
-        private void ChooseWallpaper()
-        {
-            using (System.Windows.Forms.OpenFileDialog dlg = new System.Windows.Forms.OpenFileDialog())
-            {
-                dlg.Filter = "视频|*.mp4;*.wmv;*.avi;*.mov;*.mkv|所有文件|*.*";
-                dlg.Title = "选择动态壁纸视频";
-                if (dlg.ShowDialog() != DialogResult.OK) return;
-                try
-                {
-                    string dest = Path.Combine(Native.DataDir, "wallpaper" + Path.GetExtension(dlg.FileName).ToLowerInvariant());
-                    _wall.Stop();
-                    if (!string.Equals(dlg.FileName, dest, StringComparison.OrdinalIgnoreCase)) File.Copy(dlg.FileName, dest, true);
-                    Settings.WallPath = dest;
-                    Settings.WallOn = true;
-                    Settings.Save();
-                    StartWallpaper();
-                }
-                catch (Exception ex)
-                {
-                    MessageBox.Show(ex.Message, "无法设置壁纸");
-                }
             }
         }
 
@@ -1836,7 +1694,6 @@ namespace DeskDock
             try { wins = Native.EnumRunning(); }
             catch { return; }
             _wins = wins;
-            UpdateWallPause();
 
             IntPtr fg = Native.GetForegroundWindow();
             bool ours = fg == Handle || (_launch != null && !_launch.IsDisposed && fg == _launch.Handle);
@@ -3078,29 +2935,6 @@ namespace DeskDock
             status.Click += delegate { Settings.ShowStatus = !Settings.ShowStatus; Settings.Save(); ForceRebuild(); };
             m.Items.Add(status);
 
-            ToolStripMenuItem wall = new ToolStripMenuItem("动态壁纸");
-            ToolStripMenuItem wOn = new ToolStripMenuItem("启用");
-            wOn.Checked = Settings.WallOn && _wall.Running;
-            wOn.Click += delegate
-            {
-                if (_wall.Running) { Settings.WallOn = false; Settings.Save(); _wall.Stop(); }
-                else if (string.IsNullOrEmpty(Settings.WallPath) || !File.Exists(Settings.WallPath)) ChooseWallpaper();
-                else { Settings.WallOn = true; Settings.Save(); StartWallpaper(); }
-            };
-            wall.DropDownItems.Add(wOn);
-            wall.DropDownItems.Add("选择视频…", null, delegate { ChooseWallpaper(); });
-            ToolStripMenuItem wBat = new ToolStripMenuItem("用电池时暂停（省电）");
-            wBat.Checked = Settings.WallPauseBattery;
-            wBat.Click += delegate { Settings.WallPauseBattery = !Settings.WallPauseBattery; Settings.Save(); UpdateWallPause(); };
-            wall.DropDownItems.Add(wBat);
-            if (_wall.Error != null)
-            {
-                ToolStripMenuItem err = new ToolStripMenuItem("出错：" + _wall.Error);
-                err.Enabled = false;
-                wall.DropDownItems.Add(err);
-            }
-            m.Items.Add(wall);
-
             string exePath = Application.ExecutablePath;
             ToolStripMenuItem auto = new ToolStripMenuItem("开机自动启动");
             auto.Checked = Native.AutoStartOn(exePath);
@@ -3170,7 +3004,7 @@ namespace DeskDock
         {
             int step = 0;
             System.Windows.Forms.Timer t = new System.Windows.Forms.Timer();
-            t.Interval = 2600;
+            t.Interval = 1300;
             t.Tick += delegate
             {
                 try
@@ -3944,7 +3778,7 @@ namespace DeskDock
             for (int i = 0; i < dirs.Length; i++) AddStartMenu(list, paths, names, dirs[i]);
         }
 
-        public static AppEntry MakeEntry(string path)
+        public static AppEntry MakeEntry(string path, bool classify = true)
         {
             bool folder = Directory.Exists(path);
             string name = Path.GetFileName(path);
@@ -3953,7 +3787,7 @@ namespace DeskDock
             AppEntry e = new AppEntry();
             e.Path = path;
             e.IsFolder = folder;
-            e.Kind = Classify(path, folder);
+            e.Kind = classify ? Classify(path, folder) : Kind.Other;
             bool strip = !folder && (ext == ".lnk" || ext == ".url" || ext == ".exe" || ext == ".msi");
             e.Name = strip ? Path.GetFileNameWithoutExtension(name) : name;
             try { e.Created = folder ? Directory.GetCreationTime(path) : File.GetCreationTime(path); }
