@@ -907,40 +907,89 @@ namespace DeskDock
             }
         }
 
+        private static IntPtr ExtractFrom(string file, int index, int size)
+        {
+            if (string.IsNullOrEmpty(file)) return IntPtr.Zero;
+            try
+            {
+                if (file.IndexOf('\\') < 0 && file.IndexOf('/') < 0) file = System.IO.Path.Combine(Environment.SystemDirectory, file);
+                if (!File.Exists(file)) return IntPtr.Zero;
+                IntPtr large;
+                IntPtr small;
+                uint packed = (uint)(size & 0xFFFF) | ((uint)(size & 0xFFFF) << 16);
+                int hr = SHDefExtractIcon(file, index, 0, out large, out small, packed);
+                if (small != IntPtr.Zero && small != large) DestroyIcon(small);
+                if (hr == 0 && large != IntPtr.Zero) return large;
+                if (large != IntPtr.Zero) DestroyIcon(large);
+            }
+            catch { }
+            return IntPtr.Zero;
+        }
+
         private static IntPtr ExtractPlainIcon(string path, int size)
         {
-            string iconFile = path;
-            int iconIndex = 0;
+            IntPtr h;
             if (path.EndsWith(".lnk", StringComparison.OrdinalIgnoreCase))
             {
+                string iconFile;
+                int iconIndex;
                 string target;
-                if (!TryReadShortcut(path, out iconFile, out iconIndex, out target)) iconFile = path;
-                if (string.IsNullOrEmpty(iconFile)) { iconFile = target; iconIndex = 0; }
-                if (string.IsNullOrEmpty(iconFile)) iconFile = path;
-                iconFile = Environment.ExpandEnvironmentVariables(iconFile);
-            }
-            if (!string.IsNullOrEmpty(iconFile) && !iconFile.EndsWith(".lnk", StringComparison.OrdinalIgnoreCase) && File.Exists(iconFile))
-            {
-                string ext = System.IO.Path.GetExtension(iconFile).ToLowerInvariant();
-                if (ext == ".exe" || ext == ".dll" || ext == ".ico" || ext == ".icl")
+                if (TryReadShortcut(path, out iconFile, out iconIndex, out target))
                 {
-                    IntPtr large;
-                    IntPtr small;
-                    uint packed = (uint)(size & 0xFFFF) | ((uint)(size & 0xFFFF) << 16);
-                    int hr = SHDefExtractIcon(iconFile, iconIndex, 0, out large, out small, packed);
-                    if (small != IntPtr.Zero && small != large) DestroyIcon(small);
-                    if (hr == 0 && large != IntPtr.Zero) return large;
-                    if (large != IntPtr.Zero) DestroyIcon(large);
+                    // 快捷方式自己指定的图标优先，文件没有扩展名也照样取（例如安装包里的 ProductIcon）
+                    if (!string.IsNullOrEmpty(iconFile))
+                    {
+                        h = ExtractFrom(Environment.ExpandEnvironmentVariables(iconFile), iconIndex, size);
+                        if (h != IntPtr.Zero) return h;
+                    }
+                    h = ExtractFrom(target, 0, size);
+                    if (h != IntPtr.Zero) return h;
                 }
             }
-            string query = iconFile;
-            if (string.IsNullOrEmpty(query) || !File.Exists(query) && !Directory.Exists(query)) query = path;
-            IntPtr jumbo = JumboIcon(query);
+            else
+            {
+                h = ExtractFrom(path, 0, size);
+                if (h != IntPtr.Zero) return h;
+            }
+            IntPtr jumbo = JumboIcon(path);
             if (jumbo != IntPtr.Zero) return jumbo;
             SHFILEINFO info = new SHFILEINFO();
-            IntPtr result = SHGetFileInfo(query, 0, ref info, (uint)Marshal.SizeOf(info), SHGFI_ICON | SHGFI_LARGEICON);
+            IntPtr result = SHGetFileInfo(path, 0, ref info, (uint)Marshal.SizeOf(info), SHGFI_ICON | SHGFI_LARGEICON);
             if (result == IntPtr.Zero) return IntPtr.Zero;
             return info.hIcon;
+        }
+
+        // 只认程序文件里真正的图标，取不到就返回 null（不用系统的空白文档图标顶替）
+        private static readonly Dictionary<string, Bitmap> ExeCache = new Dictionary<string, Bitmap>(StringComparer.OrdinalIgnoreCase);
+
+        public static Bitmap CachedExeIcon(string exe, int size)
+        {
+            string key = size + "|" + exe;
+            Bitmap bmp;
+            if (ExeCache.TryGetValue(key, out bmp)) return bmp;
+            bmp = null;
+            IntPtr h = ExtractFrom(exe, 0, size);
+            if (h != IntPtr.Zero)
+            {
+                try
+                {
+                    using (Icon icon = Icon.FromHandle(h))
+                    using (Bitmap raw = icon.ToBitmap())
+                    {
+                        bmp = new Bitmap(size, size, PixelFormat.Format32bppPArgb);
+                        using (Graphics g = Graphics.FromImage(bmp))
+                        {
+                            g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                            g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+                            g.DrawImage(raw, new Rectangle(0, 0, size, size));
+                        }
+                    }
+                }
+                catch { bmp = null; }
+                finally { DestroyIcon(h); }
+            }
+            ExeCache[key] = bmp;
+            return bmp;
         }
 
         // 系统图标列表里的 256 像素大图标，文件夹、文档用它才清晰
@@ -1182,6 +1231,7 @@ namespace DeskDock
         public DockForm()
         {
             _s = Native.Scale();
+            Catalog.SelfOpen = delegate { Summon(); };
             _baseSz = R(46);
             _in = R(11);
             _gap = R(8);
@@ -1363,7 +1413,7 @@ namespace DeskDock
                 it.IsExtra = true;
                 it.App = a;
                 it.Label = a.Label;
-                it.Icon = a.Exe != null ? Native.CachedIcon(a.Exe, _iconPx) : HostIcon(a.Wins[0].H);
+                it.Icon = ExtraIcon(a);
                 _items.Add(it);
             }
             if (Settings.ShowStatus)
@@ -1373,6 +1423,15 @@ namespace DeskDock
                 st.Label = "";
                 _items.Add(st);
             }
+        }
+
+        private Bitmap ExtraIcon(RunApp a)
+        {
+            if (a.Exe == null) return HostIcon(a.Wins[0].H);
+            Bitmap b = Native.CachedExeIcon(a.Exe, _iconPx);
+            if (b == null) b = HostIcon(a.Wins[0].H);
+            if (b == null) b = Native.CachedIcon(a.Exe, _iconPx);
+            return b;
         }
 
         private Bitmap HostIcon(IntPtr h)
@@ -2756,6 +2815,14 @@ namespace DeskDock
                             break;
                         case 3:
                             SaveShot("3_pad_apps.png", Screen.PrimaryScreen.Bounds);
+                            if (_launch != null) _launch.SetSearch("deskdock");
+                            break;
+                        case 4:
+                            SaveShot("4_search.png", Screen.PrimaryScreen.Bounds);
+                            if (_launch != null) _launch.SetSearch("ccs");
+                            break;
+                        case 5:
+                            SaveShot("5_search_ccs.png", Screen.PrimaryScreen.Bounds);
                             t.Stop();
                             Close();
                             break;
@@ -2802,6 +2869,7 @@ namespace DeskDock
         private readonly Font _fName, _fSmall, _fRow, _fTitle, _fBadge;
         private readonly StringFormat _nameFormat = new StringFormat(StringFormatFlags.LineLimit);
 
+        private List<AppEntry> _startList;
         private Bitmap _bg;
         private Color _avg = Color.FromArgb(40, 60, 80);
         private Rectangle _rClose, _rSide, _rSearch, _rView;
@@ -2916,6 +2984,11 @@ namespace DeskDock
             _search.SetBounds(_rSearch.X + R(46), _rSearch.Y + (_rSearch.Height - tbH) / 2, _rSearch.Width - R(46) - R(20), tbH);
         }
 
+        public void SetSearch(string text)
+        {
+            _search.Text = text;
+        }
+
         public void SetCategory(int kind)
         {
             _cat = kind;
@@ -2987,8 +3060,19 @@ namespace DeskDock
             string q = Query;
             if (q.Length > 0)
             {
+                HashSet<string> have = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                 for (int i = 0; i < _order.Count; i++)
+                {
+                    have.Add(_order[i].Name);
                     if (_order[i].Name.IndexOf(q, StringComparison.OrdinalIgnoreCase) >= 0) _view.Add(_order[i]);
+                }
+                if (_startList == null)
+                {
+                    try { _startList = Catalog.ScanStartMenu(); }
+                    catch { _startList = new List<AppEntry>(); }
+                }
+                for (int i = 0; i < _startList.Count; i++)
+                    if (!have.Contains(_startList[i].Name) && _startList[i].Name.IndexOf(q, StringComparison.OrdinalIgnoreCase) >= 0) _view.Add(_startList[i]);
             }
             else if (_cat == Kind.All)
             {
@@ -3398,6 +3482,13 @@ namespace DeskDock
             AddDesktop(list, paths, Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), false);
             AddDesktop(list, paths, Environment.GetFolderPath(Environment.SpecialFolder.CommonDesktopDirectory), false);
             AddDesktop(list, paths, Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads"), true);
+            string self = Application.ExecutablePath;
+            if (File.Exists(self) && paths.Add(self))
+            {
+                AppEntry me = MakeEntry(self);
+                me.Created = DateTime.MinValue;
+                list.Add(me);
+            }
             if (Settings.StartMenu)
             {
                 HashSet<string> names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -3405,6 +3496,18 @@ namespace DeskDock
                 AddStartMenu(list, paths, names, StartMenuDir(true));
                 AddStartMenu(list, paths, names, StartMenuDir(false));
             }
+            list.Sort(delegate(AppEntry a, AppEntry b) { return string.Compare(a.Name, b.Name, StringComparison.OrdinalIgnoreCase); });
+            return list;
+        }
+
+        // 搜索时用：开始菜单里的全部程序
+        public static List<AppEntry> ScanStartMenu()
+        {
+            List<AppEntry> list = new List<AppEntry>();
+            HashSet<string> paths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            HashSet<string> names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            AddStartMenu(list, paths, names, StartMenuDir(true));
+            AddStartMenu(list, paths, names, StartMenuDir(false));
             list.Sort(delegate(AppEntry a, AppEntry b) { return string.Compare(a.Name, b.Name, StringComparison.OrdinalIgnoreCase); });
             return list;
         }
@@ -3515,8 +3618,15 @@ namespace DeskDock
             }
         }
 
+        public static Action SelfOpen;
+
         public static void Open(AppEntry entry)
         {
+            if (string.Equals(entry.Path, Application.ExecutablePath, StringComparison.OrdinalIgnoreCase))
+            {
+                if (SelfOpen != null) SelfOpen();
+                return;
+            }
             try
             {
                 ProcessStartInfo psi = new ProcessStartInfo();
