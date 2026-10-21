@@ -7,6 +7,7 @@ using System.Drawing.Imaging;
 using System.Drawing.Text;
 using System.IO;
 using System.Net.NetworkInformation;
+using System.Management;
 using System.Security.Cryptography;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -979,6 +980,47 @@ namespace DeskDock
             if (progman != IntPtr.Zero) SetWindowPos(progman, hwnd, 0, 0, 0, 0, flags);
         }
 
+        [StructLayout(LayoutKind.Sequential)]
+        public struct DWM_THUMBNAIL_PROPERTIES
+        {
+            public int dwFlags;
+            public RECT rcDestination;
+            public RECT rcSource;
+            public byte opacity;
+            [MarshalAs(UnmanagedType.Bool)] public bool fVisible;
+            [MarshalAs(UnmanagedType.Bool)] public bool fSourceClientAreaOnly;
+        }
+
+        [DllImport("dwmapi.dll")] private static extern int DwmRegisterThumbnail(IntPtr dest, IntPtr src, out IntPtr thumb);
+        [DllImport("dwmapi.dll")] private static extern int DwmUnregisterThumbnail(IntPtr thumb);
+        [DllImport("dwmapi.dll")] private static extern int DwmUpdateThumbnailProperties(IntPtr thumb, ref DWM_THUMBNAIL_PROPERTIES props);
+        [DllImport("dwmapi.dll")] private static extern int DwmQueryThumbnailSourceSize(IntPtr thumb, out SIZE size);
+
+        // 在 dest 窗口的 area 区域里，等比例画出 src 窗口的实时缩略图
+        public static IntPtr ThumbShow(IntPtr dest, IntPtr src, Rectangle area)
+        {
+            IntPtr th;
+            if (DwmRegisterThumbnail(dest, src, out th) != 0 || th == IntPtr.Zero) return IntPtr.Zero;
+            SIZE sz;
+            if (DwmQueryThumbnailSourceSize(th, out sz) != 0 || sz.cx <= 0 || sz.cy <= 0) { DwmUnregisterThumbnail(th); return IntPtr.Zero; }
+            double k = Math.Min(area.Width / (double)sz.cx, area.Height / (double)sz.cy);
+            int w = Math.Max(1, (int)(sz.cx * k)), h = Math.Max(1, (int)(sz.cy * k));
+            int x = area.X + (area.Width - w) / 2, y = area.Y + (area.Height - h) / 2;
+            DWM_THUMBNAIL_PROPERTIES pr = new DWM_THUMBNAIL_PROPERTIES();
+            pr.dwFlags = 1 | 4 | 8;
+            pr.rcDestination = new RECT();
+            pr.rcDestination.Left = x; pr.rcDestination.Top = y; pr.rcDestination.Right = x + w; pr.rcDestination.Bottom = y + h;
+            pr.opacity = 255;
+            pr.fVisible = true;
+            DwmUpdateThumbnailProperties(th, ref pr);
+            return th;
+        }
+
+        public static void ThumbHide(IntPtr th)
+        {
+            if (th != IntPtr.Zero) DwmUnregisterThumbnail(th);
+        }
+
         public static bool TrayRect(out Rectangle r)
         {
             r = Rectangle.Empty;
@@ -1551,6 +1593,235 @@ namespace DeskDock
         }
     }
 
+    // ===================== 深色右键菜单 =====================
+
+    internal sealed class DarkColors : ProfessionalColorTable
+    {
+        private static readonly Color Bg = Color.FromArgb(30, 34, 50);
+        public DarkColors() { UseSystemColors = false; }
+        public override Color ToolStripDropDownBackground { get { return Bg; } }
+        public override Color ImageMarginGradientBegin { get { return Bg; } }
+        public override Color ImageMarginGradientMiddle { get { return Bg; } }
+        public override Color ImageMarginGradientEnd { get { return Bg; } }
+        public override Color MenuBorder { get { return Color.FromArgb(74, 80, 110); } }
+        public override Color MenuItemBorder { get { return Color.FromArgb(0, 0, 0, 0); } }
+        public override Color MenuItemSelected { get { return Color.FromArgb(60, 70, 128); } }
+        public override Color MenuItemSelectedGradientBegin { get { return Color.FromArgb(60, 70, 128); } }
+        public override Color MenuItemSelectedGradientEnd { get { return Color.FromArgb(60, 70, 128); } }
+        public override Color SeparatorDark { get { return Color.FromArgb(70, 76, 104); } }
+        public override Color SeparatorLight { get { return Bg; } }
+        public override Color CheckBackground { get { return Color.FromArgb(74, 90, 200); } }
+        public override Color CheckSelectedBackground { get { return Color.FromArgb(74, 90, 200); } }
+        public override Color CheckPressedBackground { get { return Color.FromArgb(74, 90, 200); } }
+    }
+
+    internal sealed class DarkRenderer : ToolStripProfessionalRenderer
+    {
+        public DarkRenderer() : base(new DarkColors()) { RoundedEdges = false; }
+
+        protected override void OnRenderItemText(ToolStripItemTextRenderEventArgs e)
+        {
+            e.TextColor = e.Item.Enabled ? Color.FromArgb(238, 242, 255) : Color.FromArgb(128, 136, 168);
+            base.OnRenderItemText(e);
+        }
+
+        protected override void OnRenderArrow(ToolStripArrowRenderEventArgs e)
+        {
+            e.ArrowColor = Color.FromArgb(220, 226, 255);
+            base.OnRenderArrow(e);
+        }
+
+        protected override void OnRenderItemCheck(ToolStripItemImageRenderEventArgs e)
+        {
+            Rectangle r = e.ImageRectangle;
+            Graphics g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            using (SolidBrush b = new SolidBrush(Color.FromArgb(74, 90, 200)))
+                g.FillRectangle(b, r);
+            using (Pen pen = new Pen(Color.White, 2f))
+            {
+                pen.StartCap = LineCap.Round; pen.EndCap = LineCap.Round; pen.LineJoin = LineJoin.Round;
+                g.DrawLines(pen, new PointF[] {
+                    new PointF(r.X + r.Width * 0.26f, r.Y + r.Height * 0.54f),
+                    new PointF(r.X + r.Width * 0.44f, r.Y + r.Height * 0.72f),
+                    new PointF(r.X + r.Width * 0.76f, r.Y + r.Height * 0.30f) });
+            }
+        }
+    }
+
+    // ===================== 窗口预览（悬停在程序坞图标上弹出） =====================
+
+    internal sealed class PreviewForm : Form
+    {
+        private readonly DockForm _dock;
+        private readonly List<RunWin> _wins;
+        private readonly Bitmap _icon;
+        private readonly float _s;
+        private readonly List<IntPtr> _thumbs = new List<IntPtr>();
+        private readonly List<Rectangle> _cards = new List<Rectangle>();
+        private readonly Font _fTitle, _fSmall;
+        private int _cols, _cw, _ch, _th, _pad, _gap, _margin, _tbar;
+        private int _hot = -1;
+        private bool _hotX;
+
+        protected override CreateParams CreateParams
+        {
+            get
+            {
+                CreateParams cp = base.CreateParams;
+                cp.ExStyle |= 0x80 | 0x08000000;   // TOOLWINDOW | NOACTIVATE
+                return cp;
+            }
+        }
+
+        protected override bool ShowWithoutActivation { get { return true; } }
+
+        public PreviewForm(DockForm dock, List<RunWin> wins, Bitmap icon)
+        {
+            _dock = dock;
+            _wins = wins.Count > 8 ? wins.GetRange(0, 8) : wins;
+            _icon = icon;
+            _s = Native.Scale();
+            SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint | ControlStyles.OptimizedDoubleBuffer, true);
+            FormBorderStyle = FormBorderStyle.None;
+            ShowInTaskbar = false;
+            StartPosition = FormStartPosition.Manual;
+            AutoScaleMode = AutoScaleMode.None;
+            TopMost = true;
+            BackColor = Color.FromArgb(24, 28, 44);
+            _fTitle = new Font("Microsoft YaHei UI", 13f * _s, FontStyle.Regular, GraphicsUnit.Pixel);
+            _fSmall = new Font("Microsoft YaHei UI", 12f * _s, FontStyle.Regular, GraphicsUnit.Pixel);
+            _pad = (int)(8 * _s); _gap = (int)(10 * _s); _margin = (int)(12 * _s);
+            _cw = (int)(236 * _s); _th = (int)(140 * _s); _tbar = (int)(30 * _s);
+            _ch = _pad + _th + _tbar + _pad / 2;
+            _cols = Math.Min(_wins.Count, 4);
+            int rows = (_wins.Count + _cols - 1) / _cols;
+            Size = new Size(_margin * 2 + _cols * _cw + (_cols - 1) * _gap, _margin * 2 + rows * _ch + (rows - 1) * _gap);
+            for (int i = 0; i < _wins.Count; i++)
+                _cards.Add(new Rectangle(_margin + (i % _cols) * (_cw + _gap), _margin + (i / _cols) * (_ch + _gap), _cw, _ch));
+        }
+
+        // 把预览放到 anchorX 正上方、底边在 bottom
+        public void PlaceAt(int anchorX, int bottom)
+        {
+            Rectangle sc = Screen.PrimaryScreen.Bounds;
+            int x = Math.Max(sc.Left + 8, Math.Min(sc.Right - Width - 8, anchorX - Width / 2));
+            int y = Math.Max(sc.Top + 8, bottom - Height);
+            Location = new Point(x, y);
+        }
+
+        protected override void OnHandleCreated(EventArgs e)
+        {
+            base.OnHandleCreated(e);
+            Native.Round(this);
+        }
+
+        protected override void OnShown(EventArgs e)
+        {
+            base.OnShown(e);
+            for (int i = 0; i < _wins.Count; i++)
+            {
+                if (_wins[i].Min) continue;
+                Rectangle c = _cards[i];
+                IntPtr th = Native.ThumbShow(Handle, _wins[i].H, new Rectangle(c.X + _pad, c.Y + _pad, c.Width - _pad * 2, _th));
+                if (th != IntPtr.Zero) _thumbs.Add(th);
+            }
+        }
+
+        protected override void OnFormClosed(FormClosedEventArgs e)
+        {
+            for (int i = 0; i < _thumbs.Count; i++) Native.ThumbHide(_thumbs[i]);
+            _thumbs.Clear();
+            base.OnFormClosed(e);
+        }
+
+        private Rectangle XRect(Rectangle c)
+        {
+            int sz = (int)(20 * _s);
+            return new Rectangle(c.Right - _pad - sz, c.Y + _pad + _th + (_tbar - sz) / 2, sz, sz);
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
+            for (int i = 0; i < _wins.Count; i++)
+            {
+                Rectangle c = _cards[i];
+                bool hot = i == _hot;
+                Gfx.Fill(g, hot ? Color.FromArgb(70, 82, 150) : Color.FromArgb(40, 46, 70), c, 10 * _s);
+                if (hot) Gfx.Stroke(g, Color.FromArgb(120, 150, 255), new RectangleF(c.X + 0.5f, c.Y + 0.5f, c.Width - 1, c.Height - 1), 10 * _s, 1.4f);
+                Rectangle ta = new Rectangle(c.X + _pad, c.Y + _pad, c.Width - _pad * 2, _th);
+                if (_wins[i].Min)
+                {
+                    Gfx.Fill(g, Color.FromArgb(28, 32, 52), ta, 6 * _s);
+                    if (_icon != null)
+                    {
+                        int isz = (int)(56 * _s);
+                        g.DrawImage(_icon, ta.X + (ta.Width - isz) / 2, ta.Y + (ta.Height - isz) / 2 - (int)(8 * _s), isz, isz);
+                    }
+                    TextRenderer.DrawText(g, "已最小化", _fSmall, new Rectangle(ta.X, ta.Bottom - (int)(28 * _s), ta.Width, (int)(22 * _s)), Color.FromArgb(170, 180, 220), TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
+                }
+                Rectangle xr = XRect(c);
+                Rectangle tr = new Rectangle(c.X + _pad + 2, c.Y + _pad + _th, c.Width - _pad * 2 - xr.Width - 6, _tbar);
+                TextRenderer.DrawText(g, _wins[i].Title, _fTitle, tr, Color.FromArgb(240, 244, 255), TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
+                if (hot)
+                {
+                    Gfx.Fill(g, _hotX ? Color.FromArgb(235, 232, 76, 76) : Color.FromArgb(60, 255, 255, 255), xr, xr.Width / 2f);
+                    using (Pen pen = new Pen(Color.White, Math.Max(1.4f, 1.5f * _s)))
+                    {
+                        int q = (int)(4.5 * _s), cx = xr.X + xr.Width / 2, cy = xr.Y + xr.Height / 2;
+                        g.DrawLine(pen, cx - q, cy - q, cx + q, cy + q);
+                        g.DrawLine(pen, cx + q, cy - q, cx - q, cy + q);
+                    }
+                }
+            }
+            Gfx.Stroke(g, Color.FromArgb(90, 255, 255, 255), new RectangleF(0.5f, 0.5f, Width - 1, Height - 1), 8 * _s, 1f);
+        }
+
+        private int CardAt(Point p)
+        {
+            for (int i = 0; i < _cards.Count; i++) if (_cards[i].Contains(p)) return i;
+            return -1;
+        }
+
+        protected override void OnMouseMove(MouseEventArgs e)
+        {
+            int h = CardAt(e.Location);
+            bool x = h >= 0 && XRect(_cards[h]).Contains(e.Location);
+            if (h != _hot || x != _hotX)
+            {
+                _hot = h; _hotX = x;
+                Cursor = h >= 0 ? Cursors.Hand : Cursors.Default;
+                Invalidate();
+            }
+            base.OnMouseMove(e);
+        }
+
+        protected override void OnMouseLeave(EventArgs e)
+        {
+            if (_hot != -1) { _hot = -1; _hotX = false; Invalidate(); }
+            base.OnMouseLeave(e);
+        }
+
+        protected override void OnMouseUp(MouseEventArgs e)
+        {
+            int h = CardAt(e.Location);
+            if (h >= 0 && e.Button == MouseButtons.Left)
+            {
+                RunWin w = _wins[h];
+                if (XRect(_cards[h]).Contains(e.Location)) _dock.PreviewClose(w);
+                else _dock.PreviewActivate(w);
+            }
+            else if (h >= 0 && e.Button == MouseButtons.Middle)
+            {
+                _dock.PreviewClose(_wins[h]);
+            }
+            base.OnMouseUp(e);
+        }
+    }
+
     // ===================== 底部程序坞 =====================
 
     internal sealed class RunWin
@@ -1636,6 +1907,12 @@ namespace DeskDock
         private long _hideSince;
         private bool _hiddenDrawn;
         private bool _firstFrame = true;
+        private PreviewForm _pv;
+        private RunApp _pvApp;
+        private long _pvSince, _pvLeave;
+        private readonly Dictionary<uint, string> _cmd = new Dictionary<uint, string>();
+        private DateTime _cmdAt = DateTime.MinValue;
+        private Font _fCount;
         private ClockForm _desk;
 
         private struct Seg { public int Id; public float X; public float W; }
@@ -1688,6 +1965,7 @@ namespace DeskDock
             _fS1 = new Font("Microsoft YaHei UI", 17f * _s, FontStyle.Bold, GraphicsUnit.Pixel);
             _fS2 = new Font("Microsoft YaHei UI", 13f * _s, FontStyle.Regular, GraphicsUnit.Pixel);
             _fS3 = new Font("Microsoft YaHei UI", 11f * _s, FontStyle.Regular, GraphicsUnit.Pixel);
+            _fCount = new Font("Microsoft YaHei UI", 11f * _s, FontStyle.Bold, GraphicsUnit.Pixel);
             _pinFile = Path.Combine(Native.DataDir, "pins.txt");
             Directory.CreateDirectory(Native.DataDir);
             FormBorderStyle = FormBorderStyle.None;
@@ -1783,6 +2061,7 @@ namespace DeskDock
             _tick.Stop();
             _runTimer.Stop();
             _statusTimer.Stop();
+            ClosePreview();
             if (_desk != null) _desk.Close();
             Native.UnregisterHotKey(Handle, HotId);
             Native.AppBarRemove(Handle);
@@ -1932,20 +2211,121 @@ namespace DeskDock
             return exe;
         }
 
-        private RunApp MatchPin(AppEntry e, List<RunApp> apps, HashSet<RunApp> used)
+        private static bool IsSharedDir(string dir)
+        {
+            if (string.IsNullOrEmpty(dir) || dir.Length < 12) return true;
+            Environment.SpecialFolder[] sf = {
+                Environment.SpecialFolder.Windows, Environment.SpecialFolder.System, Environment.SpecialFolder.ProgramFiles,
+                Environment.SpecialFolder.ProgramFilesX86, Environment.SpecialFolder.DesktopDirectory,
+                Environment.SpecialFolder.CommonDesktopDirectory, Environment.SpecialFolder.UserProfile
+            };
+            for (int i = 0; i < sf.Length; i++)
+            {
+                string f = Environment.GetFolderPath(sf[i]);
+                if (!string.IsNullOrEmpty(f) && string.Equals(dir.TrimEnd('\\'), f.TrimEnd('\\'), StringComparison.OrdinalIgnoreCase)) return true;
+            }
+            string win = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
+            if (!string.IsNullOrEmpty(win) && dir.StartsWith(win, StringComparison.OrdinalIgnoreCase)) return true;
+            return string.Equals(Path.GetFileName(dir.TrimEnd('\\')), "Downloads", StringComparison.OrdinalIgnoreCase);
+        }
+
+        // 第一轮只认“同一个程序文件 / 同名”；第二轮才放宽：同目录的程序、命令行里带着目标所在目录的进程（启动器 + 脚本类软件）
+        private RunApp MatchPin(AppEntry e, List<RunApp> apps, HashSet<RunApp> used, bool loose)
         {
             string exe = PinExe(e);
-            if (!string.IsNullOrEmpty(exe))
+            if (!loose)
+            {
+                if (!string.IsNullOrEmpty(exe))
+                {
+                    for (int i = 0; i < apps.Count; i++)
+                        if (!used.Contains(apps[i]) && apps[i].Exe != null && string.Equals(apps[i].Exe, exe, StringComparison.OrdinalIgnoreCase)) return apps[i];
+                }
+                for (int i = 0; i < apps.Count; i++)
+                {
+                    if (used.Contains(apps[i]) || apps[i].Exe == null) continue;
+                    if (string.Equals(Path.GetFileNameWithoutExtension(apps[i].Exe), e.Name, StringComparison.OrdinalIgnoreCase)) return apps[i];
+                }
+                return null;
+            }
+            string dir = null;
+            if (!string.IsNullOrEmpty(exe)) { try { dir = Path.GetDirectoryName(exe); } catch { } }
+            if (dir != null && !IsSharedDir(dir))
             {
                 for (int i = 0; i < apps.Count; i++)
-                    if (!used.Contains(apps[i]) && apps[i].Exe != null && string.Equals(apps[i].Exe, exe, StringComparison.OrdinalIgnoreCase)) return apps[i];
+                {
+                    if (used.Contains(apps[i]) || apps[i].Exe == null) continue;
+                    string d2 = null;
+                    try { d2 = Path.GetDirectoryName(apps[i].Exe); } catch { }
+                    if (d2 != null && string.Equals(d2, dir, StringComparison.OrdinalIgnoreCase)) return apps[i];
+                }
+                for (int i = 0; i < apps.Count; i++)
+                {
+                    if (used.Contains(apps[i])) continue;
+                    List<RunWin> hit = new List<RunWin>(), rest = new List<RunWin>();
+                    for (int k = 0; k < apps[i].Wins.Count; k++)
+                    {
+                        string c;
+                        if (_cmd.TryGetValue(apps[i].Wins[k].Pid, out c) && c != null && c.IndexOf(dir + "\\", StringComparison.OrdinalIgnoreCase) >= 0) hit.Add(apps[i].Wins[k]);
+                        else rest.Add(apps[i].Wins[k]);
+                    }
+                    if (hit.Count == 0) continue;
+                    if (rest.Count == 0) return apps[i];
+                    // 同一个 exe 下只有一部分窗口属于这个图标：拆开，其余的作为单独的运行项
+                    RunApp mine = SplitApp(apps[i], hit, apps[i].Key + "#" + e.Path);
+                    apps[i] = SplitApp(apps[i], rest, apps[i].Key + "#rest");
+                    return mine;
+                }
             }
-            for (int i = 0; i < apps.Count; i++)
+            if (e.Name.Length >= 3)
             {
-                if (used.Contains(apps[i]) || apps[i].Exe == null) continue;
-                if (string.Equals(Path.GetFileNameWithoutExtension(apps[i].Exe), e.Name, StringComparison.OrdinalIgnoreCase)) return apps[i];
+                for (int i = 0; i < apps.Count; i++)
+                {
+                    if (used.Contains(apps[i]) || apps[i].Exe != null) continue;   // 只对商店类（没有 exe 的宿主窗口）按标题找
+                    for (int k = 0; k < apps[i].Wins.Count; k++)
+                        if (apps[i].Wins[k].Title.IndexOf(e.Name, StringComparison.OrdinalIgnoreCase) >= 0) return apps[i];
+                }
             }
             return null;
+        }
+
+        private RunApp SplitApp(RunApp src, List<RunWin> wins, string key)
+        {
+            RunApp a = new RunApp();
+            a.Key = key;
+            a.Exe = src.Exe;
+            a.Label = src.Label;
+            a.Wins.AddRange(wins);
+            a.AllMin = true;
+            for (int i = 0; i < wins.Count; i++)
+            {
+                if (!wins[i].Min) a.AllMin = false;
+                if (wins[i].H == _lastFg) a.Active = true;
+            }
+            return a;
+        }
+
+        // 读取所有进程的命令行（WMI），只在出现新进程且有图标没对上号时才查，最多每 3 秒一次
+        private void EnsureCmdLines(List<RunWin> wins)
+        {
+            bool miss = false;
+            for (int i = 0; i < wins.Count; i++) if (!_cmd.ContainsKey(wins[i].Pid)) { miss = true; break; }
+            if (!miss || (DateTime.Now - _cmdAt).TotalSeconds < 3) return;
+            _cmdAt = DateTime.Now;
+            try
+            {
+                _cmd.Clear();
+                using (ManagementObjectSearcher q = new ManagementObjectSearcher("SELECT ProcessId, CommandLine FROM Win32_Process"))
+                using (ManagementObjectCollection col = q.Get())
+                {
+                    foreach (ManagementBaseObject o in col)
+                    {
+                        object pid = o["ProcessId"];
+                        if (pid != null) _cmd[Convert.ToUInt32(pid)] = o["CommandLine"] as string;
+                    }
+                }
+            }
+            catch { }
+            for (int i = 0; i < wins.Count; i++) if (!_cmd.ContainsKey(wins[i].Pid)) _cmd[wins[i].Pid] = null;
         }
 
         // 枚举当前窗口，按程序归组，与已固定的图标对上号
@@ -1998,11 +2378,22 @@ namespace DeskDock
 
             HashSet<RunApp> used = new HashSet<RunApp>();
             List<RunApp> pinApps = new List<RunApp>();
+            bool unmatched = false;
             for (int i = 0; i < _pins.Count; i++)
             {
-                RunApp m = MatchPin(_pins[i], apps, used);
-                if (m != null) used.Add(m);
+                RunApp m = MatchPin(_pins[i], apps, used, false);
+                if (m != null) used.Add(m); else unmatched = true;
                 pinApps.Add(m);
+            }
+            if (unmatched && apps.Count > 0)
+            {
+                EnsureCmdLines(wins);
+                for (int i = 0; i < _pins.Count; i++)
+                {
+                    if (pinApps[i] != null) continue;
+                    RunApp m = MatchPin(_pins[i], apps, used, true);
+                    if (m != null) { used.Add(m); pinApps[i] = m; }
+                }
             }
             List<RunApp> extras = new List<RunApp>();
             for (int i = 0; i < apps.Count; i++)
@@ -2026,6 +2417,86 @@ namespace DeskDock
             for (int i = 0; i < _pins.Count && 1 + i < _items.Count; i++) _items[1 + i].App = pinApps[i];
             for (int i = 0; i < extras.Count && 1 + _pins.Count + i < _items.Count; i++) _items[1 + _pins.Count + i].App = extras[i];
             _dirty = true;
+        }
+
+        public void PreviewActivate(RunWin w)
+        {
+            ClosePreview();
+            Native.Activate(w.H);
+            _lastFg = w.H;
+            AfterAction();
+        }
+
+        public void PreviewClose(RunWin w)
+        {
+            ClosePreview();
+            Native.CloseWindow(w.H);
+        }
+
+        private void ClosePreview()
+        {
+            if (_pv != null)
+            {
+                PreviewForm f = _pv;
+                _pv = null;
+                try { f.Close(); f.Dispose(); } catch { }
+            }
+            _pvLeave = 0;
+            _dirty = true;
+        }
+
+        private void ShowPreview(DockItem it, RunApp app)
+        {
+            ClosePreview();
+            List<RunWin> list = new List<RunWin>(app.Wins);
+            if (list.Count == 0) return;
+            _pv = new PreviewForm(this, list, it.Icon);
+            RectangleF r = IconRect(it);
+            _pv.PlaceAt(Left + (int)(r.Left + r.Width / 2f), Top + (int)r.Top - R(14));
+            _pv.Show();
+            _pvApp = app;
+        }
+
+        // 鼠标停在带窗口的图标上就弹出预览；移开（也没进预览）就收起
+        private void UpdatePreview()
+        {
+            long now = _clock.ElapsedMilliseconds;
+            DockItem it = (_hoverIdx > 0 && _hoverIdx < _items.Count && !_dragging && !_menuOpen) ? _items[_hoverIdx] : null;
+            RunApp app = (it != null && !it.IsStatus) ? it.App : null;
+            if (app != null && app.Wins.Count > 0)
+            {
+                _pvLeave = 0;
+                if (_pv != null && _pvApp != app) { ShowPreview(it, app); return; }
+                if (_pv == null)
+                {
+                    if (_pvApp != app) { _pvApp = app; _pvSince = now; }
+                    else if (now - _pvSince > 420) ShowPreview(it, app);
+                }
+                return;
+            }
+            if (_pv == null) { _pvApp = null; return; }
+            Point c = Control.MousePosition;
+            Rectangle b = _pv.Bounds;
+            b.Height += R(40);     // 预览和图标之间的空隙也算“还在里面”
+            if (b.Contains(c)) { _pvLeave = 0; return; }
+            if (_pvLeave == 0) _pvLeave = now;
+            else if (now - _pvLeave > 260) { ClosePreview(); _pvApp = null; }
+        }
+
+        private void NewWindow(AppEntry entry, RunApp app)
+        {
+            string exe = (app != null && app.Exe != null) ? app.Exe : (entry != null ? PinExe(entry) : null);
+            string name = string.IsNullOrEmpty(exe) ? "" : Path.GetFileNameWithoutExtension(exe).ToLowerInvariant();
+            try
+            {
+                if (name == "chrome" || name == "msedge" || name == "brave" || name == "vivaldi" || name == "opera") { Process.Start(exe, "--new-window"); return; }
+                if (name == "firefox") { Process.Start(exe, "-new-window"); return; }
+                if (name == "code" || name == "cursor") { Process.Start(exe, "-n"); return; }
+                if (name == "explorer") { Process.Start("explorer.exe"); return; }
+            }
+            catch { }
+            if (entry != null) Catalog.Open(entry);
+            else if (exe != null) Catalog.Open(Catalog.MakeEntry(exe));
         }
 
         private void ActivateApp(RunApp app)
@@ -2286,6 +2757,7 @@ namespace DeskDock
             if (!IsHandleCreated || !Visible) return;
             UpdateAutoHide();
             UpdateHover();
+            UpdatePreview();
             ComputeTargets();
             bool moved = Animate();
             if (moved || _dirty)
@@ -2328,7 +2800,7 @@ namespace DeskDock
             RectangleF pill = PillRect();
             int zoneTop = Top + (int)pill.Top - R(70);
             Rectangle zone = new Rectangle(Left + (int)pill.Left - R(60), zoneTop, (int)pill.Width + R(120), screen.Bottom - zoneTop);
-            bool interacting = _launch != null || _menuOpen || _dragging || _downIdx >= 0;
+            bool interacting = _launch != null || _menuOpen || _dragging || _downIdx >= 0 || _pv != null;
             bool inZone = _slide < 0.5f && zone.Contains(c);
 
             if (_summoned)
@@ -2864,6 +3336,7 @@ namespace DeskDock
                 }
                 DrawItem(g, _items[i], IconRect(_items[i]), 1f);
                 if (_items[i].App != null) DrawDot(g, _items[i], pill);
+                if (_items[i].App != null && _items[i].App.Wins.Count > 1) DrawCount(g, IconRect(_items[i]), _items[i].App.Wins.Count);
             }
 
             if (_dragging && _downIdx >= 0 && _downIdx < _items.Count)
@@ -2882,7 +3355,7 @@ namespace DeskDock
                     int seg = SegAt(_mx);
                     if (seg >= 0) DrawLabel(g, StatusLabel(seg), Math.Max(r.Left + R(60), Math.Min(r.Right - R(60), _mx)), r.Top - R(10), false);
                 }
-                else
+                else if (_pv == null)
                 {
                     DrawLabel(g, it.Label ?? "", r.Left + r.Width / 2f, r.Top - R(8), false);
                 }
@@ -2904,6 +3377,20 @@ namespace DeskDock
             Color c = it.App.Active ? Color.FromArgb(255, 84, 172, 255) : Color.FromArgb(it.App.AllMin ? 110 : 225, 255, 255, 255);
             using (SolidBrush b = new SolidBrush(c))
                 g.FillEllipse(b, it.X - d / 2f, pill.Bottom - _in / 2f - d / 2f, d, d);
+        }
+
+        private void DrawCount(Graphics g, RectangleF r, int n)
+        {
+            float d = Math.Max(15f, 17f * _s);
+            float x = r.Right - d * 0.7f, y = r.Top - d * 0.25f;
+            Gfx.Fill(g, Color.FromArgb(240, 10, 132, 255), new RectangleF(x, y, d, d), d / 2f);
+            Gfx.Stroke(g, Color.FromArgb(220, 255, 255, 255), new RectangleF(x + 0.5f, y + 0.5f, d - 1, d - 1), d / 2f, 1.2f);
+            using (SolidBrush b = new SolidBrush(Color.White))
+            using (StringFormat sf = new StringFormat())
+            {
+                sf.Alignment = StringAlignment.Center; sf.LineAlignment = StringAlignment.Center;
+                g.DrawString(n > 9 ? "9+" : n.ToString(), _fCount, b, new RectangleF(x, y, d, d), sf);
+            }
         }
 
         private void DrawItem(Graphics g, DockItem it, RectangleF r, float alpha)
@@ -3046,14 +3533,29 @@ namespace DeskDock
                     else if (it.App != null && it.App.Wins.Count > 0) ActivateApp(it.App);
                     else if (it.Entry != null)
                     {
-                        it.BounceAt = _clock.ElapsedMilliseconds;
-                        Catalog.Open(it.Entry);
+                        ClosePreview();
+                        RefreshRunning(true);     // 启动前再对一次号，别把已经开着的程序又开一份
+                        RunApp live = null;
+                        for (int q = 0; q < _items.Count; q++)
+                            if (_items[q].Entry != null && string.Equals(_items[q].Entry.Path, it.Entry.Path, StringComparison.OrdinalIgnoreCase)) { live = _items[q].App; break; }
+                        if (live != null && live.Wins.Count > 0) ActivateApp(live);
+                        else
+                        {
+                            it.BounceAt = _clock.ElapsedMilliseconds;
+                            Catalog.Open(it.Entry);
+                        }
                     }
                     AfterAction();
                 }
             }
+            else if (e.Button == MouseButtons.Middle)
+            {
+                int mi = HitItem(e.Location);
+                if (mi > 0 && mi < _items.Count && !_items[mi].IsStatus) NewWindow(_items[mi].Entry, _items[mi].App);
+            }
             else if (e.Button == MouseButtons.Right)
             {
+                ClosePreview();
                 ShowMenu(e.Location);
             }
             base.OnMouseUp(e);
@@ -3101,7 +3603,8 @@ namespace DeskDock
         private ContextMenuStrip BuildMenu(int idx)
         {
             ContextMenuStrip m = new ContextMenuStrip();
-            m.Font = new Font("Microsoft YaHei UI", 9f);
+            m.Font = new Font("Microsoft YaHei UI", 9.5f);
+            m.Renderer = new DarkRenderer();
             if (idx > 0 && idx < _items.Count && _items[idx].IsStatus)
             {
                 m.Items.Add(_muted ? "取消静音" : "静音", null, delegate { Audio.ToggleMute(); RefreshStatus(true); });
@@ -3130,7 +3633,8 @@ namespace DeskDock
                     {
                         m.Items.Add("切换到窗口", null, delegate { ActivateApp(app); });
                     }
-                    m.Items.Add("关闭窗口", null, delegate
+                    m.Items.Add("新建窗口", null, delegate { NewWindow(entry, app); });
+                    m.Items.Add(app.Wins.Count > 1 ? "关闭全部 " + app.Wins.Count + " 个窗口" : "关闭窗口", null, delegate
                     {
                         for (int k = 0; k < app.Wins.Count; k++) Native.CloseWindow(app.Wins[k].H);
                     });
@@ -3156,6 +3660,7 @@ namespace DeskDock
             m.Items.Add("添加文件夹…", null, delegate { AddByDialog(true); });
             m.Items.Add(new ToolStripSeparator());
 
+            ToolStripMenuItem settingsMenu = new ToolStripMenuItem("设置");
             ToolStripMenuItem modeMenu = new ToolStripMenuItem("程序坞显示方式");
             string[] names = { "始终显示（预留屏幕底部）", "自动隐藏（窗口挡住时）", "完全隐藏（手动呼出）" };
             for (int k = 0; k < names.Length; k++)
@@ -3166,7 +3671,7 @@ namespace DeskDock
                 mi.Click += delegate { SetMode(mode); };
                 modeMenu.DropDownItems.Add(mi);
             }
-            m.Items.Add(modeMenu);
+            settingsMenu.DropDownItems.Add(modeMenu);
 
             ToolStripMenuItem hotMenu = new ToolStripMenuItem("呼出/收起快捷键：" + (_hotIdx >= 0 ? HotNames[_hotIdx] : "未设置"));
             for (int k = 0; k < HotNames.Length; k++)
@@ -3190,22 +3695,22 @@ namespace DeskDock
             ToolStripMenuItem hotHint = new ToolStripMenuItem("也可以点系统托盘里的 DeskDock 图标，或底部小条");
             hotHint.Enabled = false;
             hotMenu.DropDownItems.Add(hotHint);
-            m.Items.Add(hotMenu);
+            settingsMenu.DropDownItems.Add(hotMenu);
 
             ToolStripMenuItem status = new ToolStripMenuItem("显示状态区（时间、网络、音量、电池、输入法）");
             status.Checked = Settings.ShowStatus;
             status.Click += delegate { Settings.ShowStatus = !Settings.ShowStatus; Settings.Save(); ForceRebuild(); };
-            m.Items.Add(status);
+            settingsMenu.DropDownItems.Add(status);
 
             string exePath = Application.ExecutablePath;
             ToolStripMenuItem auto = new ToolStripMenuItem("开机自动启动");
             auto.Checked = Native.AutoStartOn(exePath);
             auto.Click += delegate { Native.AutoStartSet(exePath, !Native.AutoStartOn(exePath)); };
-            m.Items.Add(auto);
+            settingsMenu.DropDownItems.Add(auto);
             ToolStripMenuItem delay = new ToolStripMenuItem("去掉系统对自启程序的延迟（影响所有自启项）");
             delay.Checked = Native.StartupDelayRemoved();
             delay.Click += delegate { Native.SetStartupDelayRemoved(!Native.StartupDelayRemoved()); };
-            m.Items.Add(delay);
+            settingsMenu.DropDownItems.Add(delay);
 
             ToolStripMenuItem clockMenu = new ToolStripMenuItem("桌面时钟");
             ToolStripMenuItem cOn = new ToolStripMenuItem("显示");
@@ -3226,20 +3731,21 @@ namespace DeskDock
                 pi.Click += delegate { Settings.ClockPos = pos; Settings.Save(); if (_desk != null) _desk.Apply(); };
                 clockMenu.DropDownItems.Add(pi);
             }
-            m.Items.Add(clockMenu);
+            settingsMenu.DropDownItems.Add(clockMenu);
 
             ToolStripMenuItem icons = new ToolStripMenuItem("隐藏桌面图标");
             icons.Checked = _iconsHidden;
             icons.Click += delegate { _iconsHidden = !_iconsHidden; Native.SetDesktopIconsVisible(!_iconsHidden); };
-            m.Items.Add(icons);
+            settingsMenu.DropDownItems.Add(icons);
             ToolStripMenuItem bar = new ToolStripMenuItem("自动隐藏系统任务栏");
             bar.Checked = _taskbarHidden;
             bar.Click += delegate { _taskbarHidden = !_taskbarHidden; Native.SetTaskbarAutoHide(_taskbarHidden); PlaceDockSoon(); };
-            m.Items.Add(bar);
+            settingsMenu.DropDownItems.Add(bar);
             ToolStripMenuItem start = new ToolStripMenuItem("全部软件里包含开始菜单程序");
             start.Checked = Settings.StartMenu;
             start.Click += delegate { Settings.StartMenu = !Settings.StartMenu; Settings.Save(); RebuildWatchers(); ReloadAll(); };
-            m.Items.Add(start);
+            settingsMenu.DropDownItems.Add(start);
+            m.Items.Add(settingsMenu);
             m.Items.Add("刷新", null, delegate { ReloadAll(); });
             m.Items.Add(new ToolStripSeparator());
             m.Items.Add("退出程序坞", null, delegate { Close(); });
