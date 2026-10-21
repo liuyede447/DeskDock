@@ -99,6 +99,9 @@ namespace DeskDock
         public static int DockMode = 1;
         public static bool ShowStatus = true;
         public static int Hotkey = 0;
+        public static bool ClockOn = true;
+        public static int ClockPos = 0;
+        public static bool Clock24 = true;
 
         private static string FilePath { get { return System.IO.Path.Combine(Native.DataDir, "settings.txt"); } }
 
@@ -121,6 +124,9 @@ namespace DeskDock
                         case "dockmode": if (int.TryParse(v, out n) && n >= 0 && n <= 2) DockMode = n; break;
                         case "status": ShowStatus = v == "1"; break;
                         case "hotkey": if (int.TryParse(v, out n) && n >= 0 && n < 7) Hotkey = n; break;
+                        case "clock": ClockOn = v == "1"; break;
+                        case "clockpos": if (int.TryParse(v, out n) && n >= 0 && n <= 4) ClockPos = n; break;
+                        case "clock24": Clock24 = v == "1"; break;
                     }
                 }
             }
@@ -135,7 +141,10 @@ namespace DeskDock
                     "startmenu=" + (StartMenu ? "1" : "0"),
                     "dockmode=" + DockMode,
                     "status=" + (ShowStatus ? "1" : "0"),
-                    "hotkey=" + Hotkey
+                    "hotkey=" + Hotkey,
+                    "clock=" + (ClockOn ? "1" : "0"),
+                    "clockpos=" + ClockPos,
+                    "clock24=" + (Clock24 ? "1" : "0")
                 });
             }
             catch { }
@@ -959,6 +968,17 @@ namespace DeskDock
             catch { }
         }
 
+        [DllImport("user32.dll")] private static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int cx, int cy, uint flags);
+
+        // 先沉到最底，再把桌面（Progman）压到它后面：于是它在壁纸之上、所有应用窗口之下
+        public static void SendToDesktopLevel(IntPtr hwnd)
+        {
+            const uint flags = 0x0001 | 0x0002 | 0x0010;   // NOSIZE | NOMOVE | NOACTIVATE
+            SetWindowPos(hwnd, (IntPtr)1, 0, 0, 0, 0, flags);
+            IntPtr progman = FindWindow("Progman", null);
+            if (progman != IntPtr.Zero) SetWindowPos(progman, hwnd, 0, 0, 0, 0, flags);
+        }
+
         public static bool TrayRect(out Rectangle r)
         {
             r = Rectangle.Empty;
@@ -1293,6 +1313,244 @@ namespace DeskDock
         }
     }
 
+    // ===================== 桌面时钟（圆润字体） =====================
+
+    internal sealed class ClockForm : Form
+    {
+        private readonly System.Windows.Forms.Timer _t = new System.Windows.Forms.Timer();
+        private readonly float _s;
+        private Bitmap _bmp;
+        private int _w, _h;
+        private string _digitsFont, _textFont;
+        private int _lastKey = -1;
+        private int _lowered;
+
+        protected override CreateParams CreateParams
+        {
+            get
+            {
+                CreateParams cp = base.CreateParams;
+                cp.ExStyle |= 0x80000 | 0x80 | 0x20 | 0x08000000;   // LAYERED | TOOLWINDOW | TRANSPARENT(点击穿透) | NOACTIVATE
+                return cp;
+            }
+        }
+
+        protected override bool ShowWithoutActivation { get { return true; } }
+
+        public ClockForm()
+        {
+            _s = Native.Scale();
+            FormBorderStyle = FormBorderStyle.None;
+            ShowInTaskbar = false;
+            StartPosition = FormStartPosition.Manual;
+            AutoScaleMode = AutoScaleMode.None;
+            _digitsFont = PickFont(new string[] { "Arial Rounded MT Bold", "Segoe UI Variable Display", "Microsoft YaHei UI" });
+            _textFont = PickFont(new string[] { "幼圆", "Microsoft YaHei UI" });
+            _w = (int)(660 * _s);
+            _h = (int)(236 * _s);
+            _t.Interval = 250;
+            _t.Tick += delegate { Tick(); };
+        }
+
+        private static string PickFont(string[] names)
+        {
+            using (System.Drawing.Text.InstalledFontCollection fc = new System.Drawing.Text.InstalledFontCollection())
+            {
+                for (int i = 0; i < names.Length; i++)
+                    for (int j = 0; j < fc.Families.Length; j++)
+                        if (fc.Families[j].Name == names[i]) return names[i];
+            }
+            return "Microsoft YaHei UI";
+        }
+
+        protected override void OnShown(EventArgs e)
+        {
+            base.OnShown(e);
+            Reposition();
+            _t.Start();
+            Draw(true);
+        }
+
+        protected override void OnFormClosed(FormClosedEventArgs e)
+        {
+            _t.Stop();
+            if (_bmp != null) _bmp.Dispose();
+            base.OnFormClosed(e);
+        }
+
+        // 位置：0 左上 1 右上 2 左下 3 右下 4 顶部居中
+        public void Reposition()
+        {
+            Rectangle b = Screen.PrimaryScreen.Bounds;
+            int mx = (int)(b.Width * 0.04), my = (int)(b.Height * 0.04);
+            int x, y;
+            switch (Settings.ClockPos)
+            {
+                case 1: x = b.Right - mx - _w; y = b.Top + my; break;
+                case 2: x = b.Left + mx; y = b.Bottom - _h - (int)(b.Height * 0.17); break;
+                case 3: x = b.Right - mx - _w; y = b.Bottom - _h - (int)(b.Height * 0.17); break;
+                case 4: x = b.Left + (b.Width - _w) / 2; y = b.Top + my; break;
+                default: x = b.Left + mx; y = b.Top + my; break;
+            }
+            SetBounds(x, y, _w, _h);
+            _lastKey = -1;
+            Draw(true);
+        }
+
+        public void Apply()
+        {
+            if (!Settings.ClockOn) { if (Visible) Hide(); return; }
+            if (!Visible) { Show(); }
+            Reposition();
+        }
+
+        private void Tick()
+        {
+            if (!Visible) return;
+            Draw(false);
+            if (_lowered++ % 20 == 0) Native.SendToDesktopLevel(Handle);   // 每 5 秒确认一次层级
+        }
+
+        private static GraphicsPath TextPath(string text, string font, FontStyle style, float emPx, PointF at)
+        {
+            GraphicsPath p = new GraphicsPath();
+            using (FontFamily ff = new FontFamily(font))
+            using (StringFormat sf = new StringFormat(StringFormat.GenericTypographic))
+                p.AddString(text, ff, (int)style, emPx, at, sf);
+            return p;
+        }
+
+        private void Draw(bool force)
+        {
+            if (!IsHandleCreated) return;
+            DateTime now = DateTime.Now;
+            int colonPhase = (now.Millisecond / 250) % 4;   // 冒号一呼一吸
+            int key = now.Hour * 100000 + now.Minute * 1000 + colonPhase * 10 + (Settings.Clock24 ? 1 : 0);
+            if (!force && key == _lastKey) return;
+            _lastKey = key;
+            if (_bmp == null || _bmp.Width != _w || _bmp.Height != _h)
+            {
+                if (_bmp != null) _bmp.Dispose();
+                _bmp = new Bitmap(_w, _h, PixelFormat.Format32bppPArgb);
+            }
+            using (Graphics g = Graphics.FromImage(_bmp))
+            {
+                g.Clear(Color.Transparent);
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+                g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
+                Paint(g, now, colonPhase);
+            }
+            Native.SetLayeredBitmap(Handle, _bmp, new Point(Left, Top));
+        }
+
+        private void Paint(Graphics g, DateTime now, int colonPhase)
+        {
+            float s = _s, em = 106 * s;
+            int hour = Settings.Clock24 ? now.Hour : (now.Hour % 12 == 0 ? 12 : now.Hour % 12);
+            string hh = Settings.Clock24 ? now.Hour.ToString("00") : hour.ToString();
+            string mm = now.Minute.ToString("00");
+            float pad = 22 * s;
+            // 以 "88" 的宽度为基准排版，数字变化时冒号不乱跳
+            float pairW, colonW;
+            using (GraphicsPath m1 = TextPath("88", _digitsFont, FontStyle.Regular, em, PointF.Empty))
+            using (GraphicsPath m2 = TextPath(":", _digitsFont, FontStyle.Regular, em, PointF.Empty))
+            {
+                pairW = m1.GetBounds().Right;
+                colonW = Math.Max(m2.GetBounds().Right, em * 0.22f);
+            }
+            float y0 = pad * 0.4f;
+            float hhW;
+            using (GraphicsPath mh = TextPath(hh, _digitsFont, FontStyle.Regular, em, PointF.Empty)) hhW = mh.GetBounds().Right;
+            float x = pad;
+            if (!Settings.Clock24 && hh.Length == 1) x += (pairW - hhW) * 0.5f;
+            float colonX = pad + pairW + em * 0.06f;
+            float mmX = colonX + colonW + em * 0.06f;
+            float colonAlpha = colonPhase < 2 ? 1f : 0.35f;
+
+            Color glow = Color.FromArgb(110, 130, 255);
+            DrawGlyphs(g, hh, x, y0, em, 1f, glow, s);
+            DrawGlyphs(g, ":", colonX, y0 - em * 0.03f, em, colonAlpha, glow, s);
+            DrawGlyphs(g, mm, mmX, y0, em, 1f, glow, s);
+
+            // 日期 + 太阳/月亮
+            float dy = y0 + em * 1.16f;
+            string[] wk = { "星期日", "星期一", "星期二", "星期三", "星期四", "星期五", "星期六" };
+            string date = now.Month + "月" + now.Day + "日  " + wk[(int)now.DayOfWeek];
+            float iconS = 26 * s;
+            DrawSunMoon(g, pad + iconS * 0.6f, dy + 20 * s, iconS, now.Hour >= 6 && now.Hour < 18);
+            using (GraphicsPath dp = TextPath(date, _textFont, FontStyle.Bold, 30 * s, new PointF(pad + iconS * 1.6f, dy)))
+            {
+                using (Pen halo = new Pen(Color.FromArgb(34, 110, 130, 255), 7 * s) { LineJoin = LineJoin.Round })
+                    g.DrawPath(halo, dp);
+                using (SolidBrush b = new SolidBrush(Color.FromArgb(250, 248, 250, 255)))
+                    g.FillPath(b, dp);
+            }
+        }
+
+        // 数字：柔和光晕 + 渐变填充 + 圆角描边，看起来像一块糖
+        private void DrawGlyphs(Graphics g, string text, float x, float y, float em, float alpha, Color glow, float s)
+        {
+            using (GraphicsPath p = TextPath(text, _digitsFont, FontStyle.Regular, em, new PointF(x, y)))
+            {
+                RectangleF bb = p.GetBounds();
+                float[] w = { 24 * s, 15 * s, 8 * s };
+                int[] a = { 9, 16, 26 };
+                for (int i = 0; i < 3; i++)
+                    using (Pen pen = new Pen(Color.FromArgb((int)(a[i] * alpha), glow), w[i]) { LineJoin = LineJoin.Round })
+                        g.DrawPath(pen, p);
+                using (Pen shadow = new Pen(Color.FromArgb((int)(60 * alpha), 20, 24, 90), 3 * s) { LineJoin = LineJoin.Round })
+                {
+                    GraphicsState st = g.Save();
+                    g.TranslateTransform(0, 4 * s);
+                    g.DrawPath(shadow, p);
+                    g.Restore(st);
+                }
+                if (bb.Width < 1 || bb.Height < 1) return;
+                using (LinearGradientBrush lb = new LinearGradientBrush(new RectangleF(bb.X, bb.Y - 2, bb.Width, bb.Height + 4), Color.FromArgb((int)(255 * alpha), 255, 255, 255), Color.FromArgb((int)(255 * alpha), 190, 202, 255), 90f))
+                    g.FillPath(lb, p);
+                using (Pen edge = new Pen(Color.FromArgb((int)(120 * alpha), 255, 255, 255), Math.Max(1f, 1.6f * s)) { LineJoin = LineJoin.Round })
+                    g.DrawPath(edge, p);
+            }
+        }
+
+        private static void DrawSunMoon(Graphics g, float cx, float cy, float size, bool day)
+        {
+            float r = size * 0.32f;
+            if (day)
+            {
+                using (SolidBrush b = new SolidBrush(Color.FromArgb(255, 255, 214, 120)))
+                    g.FillEllipse(b, cx - r, cy - r, r * 2, r * 2);
+                using (Pen pen = new Pen(Color.FromArgb(230, 255, 214, 120), size * 0.09f))
+                {
+                    pen.StartCap = LineCap.Round; pen.EndCap = LineCap.Round;
+                    for (int i = 0; i < 8; i++)
+                    {
+                        double a = i * Math.PI / 4;
+                        g.DrawLine(pen, cx + (float)Math.Cos(a) * r * 1.5f, cy + (float)Math.Sin(a) * r * 1.5f, cx + (float)Math.Cos(a) * r * 2.0f, cy + (float)Math.Sin(a) * r * 2.0f);
+                    }
+                }
+            }
+            else
+            {
+                using (GraphicsPath p = new GraphicsPath())
+                {
+                    p.AddEllipse(cx - r * 1.2f, cy - r * 1.2f, r * 2.4f, r * 2.4f);
+                    using (GraphicsPath cut = new GraphicsPath())
+                    {
+                        cut.AddEllipse(cx - r * 0.2f, cy - r * 1.5f, r * 2.2f, r * 2.2f);
+                        using (Region reg = new Region(p))
+                        {
+                            reg.Exclude(cut);
+                            using (SolidBrush b = new SolidBrush(Color.FromArgb(255, 214, 222, 255)))
+                                g.FillRegion(b, reg);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     // ===================== 底部程序坞 =====================
 
     internal sealed class RunWin
@@ -1378,6 +1636,7 @@ namespace DeskDock
         private long _hideSince;
         private bool _hiddenDrawn;
         private bool _firstFrame = true;
+        private ClockForm _desk;
 
         private struct Seg { public int Id; public float X; public float W; }
         private const int HotId = 0x0DD1;
@@ -1512,6 +1771,8 @@ namespace DeskDock
             _tick.Start();
             MakeTray();
             ApplyMode();
+            _desk = new ClockForm();
+            if (Settings.ClockOn) _desk.Apply();
             Program.Mark("tray + mode applied");
 
             if (ShotDir != null) StartShot();
@@ -1522,6 +1783,7 @@ namespace DeskDock
             _tick.Stop();
             _runTimer.Stop();
             _statusTimer.Stop();
+            if (_desk != null) _desk.Close();
             Native.UnregisterHotKey(Handle, HotId);
             Native.AppBarRemove(Handle);
             if (_notify != null) { _notify.Visible = false; _notify.Dispose(); }
@@ -2944,6 +3206,27 @@ namespace DeskDock
             delay.Checked = Native.StartupDelayRemoved();
             delay.Click += delegate { Native.SetStartupDelayRemoved(!Native.StartupDelayRemoved()); };
             m.Items.Add(delay);
+
+            ToolStripMenuItem clockMenu = new ToolStripMenuItem("桌面时钟");
+            ToolStripMenuItem cOn = new ToolStripMenuItem("显示");
+            cOn.Checked = Settings.ClockOn;
+            cOn.Click += delegate { Settings.ClockOn = !Settings.ClockOn; Settings.Save(); if (_desk != null) _desk.Apply(); };
+            clockMenu.DropDownItems.Add(cOn);
+            ToolStripMenuItem c24 = new ToolStripMenuItem("24 小时制");
+            c24.Checked = Settings.Clock24;
+            c24.Click += delegate { Settings.Clock24 = !Settings.Clock24; Settings.Save(); if (_desk != null) _desk.Apply(); };
+            clockMenu.DropDownItems.Add(c24);
+            clockMenu.DropDownItems.Add(new ToolStripSeparator());
+            string[] cposNames = { "左上角", "右上角", "左下角", "右下角", "顶部居中" };
+            for (int k = 0; k < cposNames.Length; k++)
+            {
+                int pos = k;
+                ToolStripMenuItem pi = new ToolStripMenuItem("位置：" + cposNames[k]);
+                pi.Checked = Settings.ClockPos == k;
+                pi.Click += delegate { Settings.ClockPos = pos; Settings.Save(); if (_desk != null) _desk.Apply(); };
+                clockMenu.DropDownItems.Add(pi);
+            }
+            m.Items.Add(clockMenu);
 
             ToolStripMenuItem icons = new ToolStripMenuItem("隐藏桌面图标");
             icons.Checked = _iconsHidden;
