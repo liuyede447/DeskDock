@@ -38,12 +38,19 @@ namespace DeskDock
         {
             try { Mark("Main entered, process age " + (int)(DateTime.Now - Process.GetCurrentProcess().StartTime).TotalMilliseconds + " ms"); }
             catch { }
+            if (args.Length >= 1 && args[0] == "--restore-taskbar")
+            {
+                Native.TaskbarRestore();
+                return;
+            }
             bool shot = args.Length >= 2 && args[0] == "--shot";
             bool created;
             Mutex single = new Mutex(true, "Local\\DeskDock_single_instance", out created);
             if (!created && !shot) return;
+            AppDomain.CurrentDomain.ProcessExit += delegate { Native.TaskbarRestore(); };
             try
             {
+                Native.TaskbarRestore();          // 启动时先还原一次，万一上次是被强行结束的
                 Native.SetProcessDpiAwarenessContext(new IntPtr(-4));
                 Application.EnableVisualStyles();
                 Application.SetCompatibleTextRenderingDefault(false);
@@ -54,6 +61,7 @@ namespace DeskDock
             }
             catch (Exception ex)
             {
+                Native.TaskbarRestore();
                 try { File.WriteAllText(Path.Combine(Native.DataDir, "error.log"), ex.ToString()); }
                 catch { }
             }
@@ -103,6 +111,7 @@ namespace DeskDock
         public static bool ClockOn = true;
         public static int ClockPos = 0;
         public static bool Clock24 = true;
+        public static bool TaskbarOnDemand = true;
 
         private static string FilePath { get { return System.IO.Path.Combine(Native.DataDir, "settings.txt"); } }
 
@@ -128,6 +137,7 @@ namespace DeskDock
                         case "clock": ClockOn = v == "1"; break;
                         case "clockpos": if (int.TryParse(v, out n) && n >= 0 && n <= 4) ClockPos = n; break;
                         case "clock24": Clock24 = v == "1"; break;
+                        case "taskbar": TaskbarOnDemand = v == "1"; break;
                     }
                 }
             }
@@ -145,7 +155,8 @@ namespace DeskDock
                     "hotkey=" + Hotkey,
                     "clock=" + (ClockOn ? "1" : "0"),
                     "clockpos=" + ClockPos,
-                    "clock24=" + (Clock24 ? "1" : "0")
+                    "clock24=" + (Clock24 ? "1" : "0"),
+                    "taskbar=" + (TaskbarOnDemand ? "1" : "0")
                 });
             }
             catch { }
@@ -1021,11 +1032,47 @@ namespace DeskDock
             if (th != IntPtr.Zero) DwmUnregisterThumbnail(th);
         }
 
+        // 把系统任务栏整个藏起来 / 按需请出来。呼出时临时改成“固定显示”（Windows 认的正规方式），收回时改回自动隐藏并隐藏窗口
+        public static void TaskbarVisible(bool show)
+        {
+            IntPtr tw = FindWindow("Shell_TrayWnd", null);
+            IntPtr sw = FindWindow("Shell_SecondaryTrayWnd", null);
+            if (show)
+            {
+                SetTaskbarAutoHide(false);
+                if (tw != IntPtr.Zero) ShowWindow(tw, SW_SHOW);
+                if (sw != IntPtr.Zero) ShowWindow(sw, SW_SHOW);
+                return;
+            }
+            SetTaskbarAutoHide(true);
+            if (tw != IntPtr.Zero) ShowWindow(tw, SW_HIDE);
+            if (sw != IntPtr.Zero) ShowWindow(sw, SW_HIDE);
+        }
+
+        public static bool TaskbarIsVisible()
+        {
+            IntPtr tw = FindWindow("Shell_TrayWnd", null);
+            return tw != IntPtr.Zero && IsWindowVisible(tw);
+        }
+
+        public static void TaskbarRestore()
+        {
+            try
+            {
+                IntPtr tw = FindWindow("Shell_TrayWnd", null);
+                IntPtr sw = FindWindow("Shell_SecondaryTrayWnd", null);
+                if (tw != IntPtr.Zero) ShowWindow(tw, SW_SHOW);
+                if (sw != IntPtr.Zero) ShowWindow(sw, SW_SHOW);
+                SetTaskbarAutoHide(false);
+            }
+            catch { }
+        }
+
         public static bool TrayRect(out Rectangle r)
         {
             r = Rectangle.Empty;
             IntPtr tw = FindWindow("Shell_TrayWnd", null);
-            if (tw == IntPtr.Zero) return false;
+            if (tw == IntPtr.Zero || !IsWindowVisible(tw)) return false;
             RECT rc;
             if (!GetWindowRect(tw, out rc)) return false;
             r = Rectangle.FromLTRB(rc.Left, rc.Top, rc.Right, rc.Bottom);
@@ -1908,7 +1955,10 @@ namespace DeskDock
         private bool _hiddenDrawn;
         private bool _firstFrame = true;
         private PreviewForm _pv;
-        private RunApp _pvApp;
+        private bool _tbShown;
+        private long _tbLeave, _gridClick;
+        private const int TbHotId = 0x0DD2;
+        private string _pvKey, _pvSig;
         private long _pvSince, _pvLeave;
         private readonly Dictionary<uint, string> _cmd = new Dictionary<uint, string>();
         private DateTime _cmdAt = DateTime.MinValue;
@@ -2000,6 +2050,7 @@ namespace DeskDock
         {
             base.OnHandleCreated(e);
             InitHot();
+            Native.RegisterHotKey(Handle, TbHotId, 0x3, (uint)Keys.B);   // Ctrl+Alt+B：呼出 / 收起系统任务栏
         }
 
         private bool RegisterHot(int idx)
@@ -2029,6 +2080,11 @@ namespace DeskDock
                 ToggleSummon();
                 return;
             }
+            if (m.Msg == 0x0312 && m.WParam.ToInt32() == TbHotId)
+            {
+                ToggleTaskbar();
+                return;
+            }
             base.WndProc(ref m);
         }
 
@@ -2038,6 +2094,7 @@ namespace DeskDock
             Program.Mark("OnShown begin");
             Native.SetDesktopIconsVisible(false);
             Native.SetTaskbarAutoHide(true);
+            ApplyTaskbarMode();
             Program.Mark("desktop icons hidden, taskbar autohide set");
             PlaceDock();
             Program.Mark("dock placed");
@@ -2061,9 +2118,11 @@ namespace DeskDock
             _tick.Stop();
             _runTimer.Stop();
             _statusTimer.Stop();
+            Native.TaskbarRestore();
             ClosePreview();
             if (_desk != null) _desk.Close();
             Native.UnregisterHotKey(Handle, HotId);
+            Native.UnregisterHotKey(Handle, TbHotId);
             Native.AppBarRemove(Handle);
             if (_notify != null) { _notify.Visible = false; _notify.Dispose(); }
             Native.SetDesktopIconsVisible(true);
@@ -2132,7 +2191,7 @@ namespace DeskDock
             _items.Clear();
             DockItem grid = new DockItem();
             grid.IsGrid = true;
-            grid.Label = "全部软件";
+            grid.Label = "全部软件（双击：呼出系统任务栏）";
             _items.Add(grid);
             for (int i = 0; i < _pins.Count; i++)
             {
@@ -2454,7 +2513,18 @@ namespace DeskDock
             RectangleF r = IconRect(it);
             _pv.PlaceAt(Left + (int)(r.Left + r.Width / 2f), Top + (int)r.Top - R(14));
             _pv.Show();
-            _pvApp = app;
+            _pvKey = app.Key;
+            _pvSig = PreviewSig(app);
+            Program.Mark("preview shown: " + app.Key);
+            Program.Flush();
+        }
+
+        // 窗口集合和最小化状态的签名，只有它变了预览才需要重建
+        private static string PreviewSig(RunApp app)
+        {
+            StringBuilder sb = new StringBuilder();
+            for (int i = 0; i < app.Wins.Count; i++) sb.Append(app.Wins[i].H.ToInt64()).Append(app.Wins[i].Min ? 'm' : 'n').Append(',');
+            return sb.ToString();
         }
 
         // 鼠标停在带窗口的图标上就弹出预览；移开（也没进预览）就收起
@@ -2466,21 +2536,23 @@ namespace DeskDock
             if (app != null && app.Wins.Count > 0)
             {
                 _pvLeave = 0;
-                if (_pv != null && _pvApp != app) { ShowPreview(it, app); return; }
-                if (_pv == null)
+                if (_pv != null)
                 {
-                    if (_pvApp != app) { _pvApp = app; _pvSince = now; }
-                    else if (now - _pvSince > 420) ShowPreview(it, app);
+                    if (_pvKey != app.Key) ShowPreview(it, app);                 // 换到了另一个程序：立刻切换
+                    else if (_pvSig != PreviewSig(app)) ShowPreview(it, app);     // 同一个程序但窗口变了：重建
+                    return;
                 }
+                if (_pvKey != app.Key) { _pvKey = app.Key; _pvSince = now; }
+                else if (now - _pvSince > 420) ShowPreview(it, app);
                 return;
             }
-            if (_pv == null) { _pvApp = null; return; }
+            if (_pv == null) { _pvKey = null; return; }
             Point c = Control.MousePosition;
             Rectangle b = _pv.Bounds;
             b.Height += R(40);     // 预览和图标之间的空隙也算“还在里面”
             if (b.Contains(c)) { _pvLeave = 0; return; }
             if (_pvLeave == 0) _pvLeave = now;
-            else if (now - _pvLeave > 260) { ClosePreview(); _pvApp = null; }
+            else if (now - _pvLeave > 260) { ClosePreview(); _pvKey = null; }
         }
 
         private void NewWindow(AppEntry entry, RunApp app)
@@ -2758,6 +2830,7 @@ namespace DeskDock
             UpdateAutoHide();
             UpdateHover();
             UpdatePreview();
+            WatchTaskbar();
             ComputeTargets();
             bool moved = Animate();
             if (moved || _dirty)
@@ -2845,6 +2918,65 @@ namespace DeskDock
                 _slide = target;
                 _dirty = true;
             }
+        }
+
+        private void ApplyTaskbarMode()
+        {
+            _tbShown = false;
+            _tbLeave = 0;
+            if (Settings.TaskbarOnDemand) Native.TaskbarVisible(false);
+            else { Native.TaskbarVisible(true); Native.SetTaskbarAutoHide(true); }   // 系统模式：恢复成普通的自动隐藏（会弹出）
+            PlaceDockSoon();
+        }
+
+        // 快捷键 Ctrl+Alt+B 或双击九宫格：把系统任务栏请出来（时钟、托盘图标、网络等都在里面），再按一次或移开鼠标就收回
+        private void ToggleTaskbar()
+        {
+            if (!Settings.TaskbarOnDemand) return;
+            _tbShown = !_tbShown;
+            _tbLeave = 0;
+            Native.TaskbarVisible(_tbShown);
+            PlaceDockSoon();
+        }
+
+        private void WatchTaskbar()
+        {
+            // 按需模式下没人叫它时，Explorer 一把它显示出来（鼠标碰底边、程序闪烁提醒等）就立刻压回去
+            if (Settings.TaskbarOnDemand && !_tbShown)
+            {
+                if (Native.TaskbarIsVisible()) Native.TaskbarVisible(false);
+                return;
+            }
+            if (!_tbShown) return;
+            Rectangle tray;
+            if (!Native.TrayRect(out tray)) return;
+            Point c = Control.MousePosition;
+            Rectangle zone = new Rectangle(tray.Left, tray.Top - R(80), tray.Width, tray.Height + R(80));
+            if (zone.Contains(c) || Control.MouseButtons != MouseButtons.None) { _tbLeave = 0; return; }
+            long now = _clock.ElapsedMilliseconds;
+            if (_tbLeave == 0) _tbLeave = now;
+            else if (now - _tbLeave > 4000)
+            {
+                _tbShown = false;
+                _tbLeave = 0;
+                Native.TaskbarVisible(false);
+                PlaceDockSoon();
+            }
+        }
+
+        private void GridClick()
+        {
+            long now = _clock.ElapsedMilliseconds;
+            if (_gridClick != 0 && now - _gridClick <= SystemInformation.DoubleClickTime + 120)
+            {
+                _gridClick = 0;
+                if (_launch != null && !_launch.IsDisposed) { _launch.Close(); _launch = null; }
+                if (Settings.TaskbarOnDemand) ToggleTaskbar();
+                else Native.KeyChord(0x5B);            // 系统模式下双击九宫格：打开开始菜单
+                return;
+            }
+            _gridClick = now;
+            ToggleLaunchpad();
         }
 
         private void Summon()
@@ -3528,7 +3660,7 @@ namespace DeskDock
                 else if (idx >= 0 && idx < _items.Count)
                 {
                     DockItem it = _items[idx];
-                    if (it.IsGrid) ToggleLaunchpad();
+                    if (it.IsGrid) GridClick();
                     else if (it.IsStatus) StatusClick(SegAt(e.X));
                     else if (it.App != null && it.App.Wins.Count > 0) ActivateApp(it.App);
                     else if (it.Entry != null)
@@ -3737,10 +3869,14 @@ namespace DeskDock
             icons.Checked = _iconsHidden;
             icons.Click += delegate { _iconsHidden = !_iconsHidden; Native.SetDesktopIconsVisible(!_iconsHidden); };
             settingsMenu.DropDownItems.Add(icons);
-            ToolStripMenuItem bar = new ToolStripMenuItem("自动隐藏系统任务栏");
-            bar.Checked = _taskbarHidden;
-            bar.Click += delegate { _taskbarHidden = !_taskbarHidden; Native.SetTaskbarAutoHide(_taskbarHidden); PlaceDockSoon(); };
+            ToolStripMenuItem bar = new ToolStripMenuItem("系统任务栏：完全隐藏，按需呼出");
+            bar.Checked = Settings.TaskbarOnDemand;
+            bar.Click += delegate { Settings.TaskbarOnDemand = !Settings.TaskbarOnDemand; Settings.Save(); ApplyTaskbarMode(); };
             settingsMenu.DropDownItems.Add(bar);
+            ToolStripMenuItem barNow = new ToolStripMenuItem(_tbShown ? "收起系统任务栏（Ctrl+Alt+B）" : "呼出系统任务栏（Ctrl+Alt+B，或双击九宫格）");
+            barNow.Enabled = Settings.TaskbarOnDemand;
+            barNow.Click += delegate { ToggleTaskbar(); };
+            settingsMenu.DropDownItems.Add(barNow);
             ToolStripMenuItem start = new ToolStripMenuItem("全部软件里包含开始菜单程序");
             start.Checked = Settings.StartMenu;
             start.Click += delegate { Settings.StartMenu = !Settings.StartMenu; Settings.Save(); RebuildWatchers(); ReloadAll(); };
