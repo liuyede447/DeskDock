@@ -731,10 +731,14 @@ namespace DeskDock
             uint pid;
             uint target = GetWindowThreadProcessId(h, out pid);
             uint me = GetCurrentThreadId();
-            bool attached = false;
-            if (target != me) attached = AttachThreadInput(me, target, true);
+            uint fgT = GetWindowThreadProcessId(GetForegroundWindow(), out pid);
+            bool a1 = target != me && AttachThreadInput(me, target, true);
+            bool a2 = fgT != me && fgT != target && AttachThreadInput(me, fgT, true);
+            keybd_event(0x12, 0, 0, UIntPtr.Zero);      // 按一下 Alt，绕开前台锁
+            keybd_event(0x12, 0, 2, UIntPtr.Zero);
             SetForegroundWindow(h);
-            if (attached) AttachThreadInput(me, target, false);
+            if (a2) AttachThreadInput(me, fgT, false);
+            if (a1) AttachThreadInput(me, target, false);
         }
 
         public static void Minimize(IntPtr h) { ShowWindow(h, 6); }
@@ -1047,6 +1051,43 @@ namespace DeskDock
             SetTaskbarAutoHide(true);
             if (tw != IntPtr.Zero) ShowWindow(tw, SW_HIDE);
             if (sw != IntPtr.Zero) ShowWindow(sw, SW_HIDE);
+        }
+
+        public static bool OverflowOpen()
+        {
+            IntPtr h = FindWindow("TopLevelWindowForOverflowXamlIsland", null);
+            if (h == IntPtr.Zero) h = FindWindow("NotifyIconOverflowWindow", null);
+            return h != IntPtr.Zero && IsWindowVisible(h);
+        }
+
+        private static IntPtr OverflowHandle()
+        {
+            IntPtr h = FindWindow("TopLevelWindowForOverflowXamlIsland", null);
+            if (h == IntPtr.Zero) h = FindWindow("NotifyIconOverflowWindow", null);
+            return h;
+        }
+
+        public static bool OverflowRect(out Rectangle r)
+        {
+            r = Rectangle.Empty;
+            IntPtr h = OverflowHandle();
+            RECT rc;
+            if (h == IntPtr.Zero || !IsWindowVisible(h) || !GetWindowRect(h, out rc)) return false;
+            r = Rectangle.FromLTRB(rc.Left, rc.Top, rc.Right, rc.Bottom);
+            return true;
+        }
+
+        public static void MoveOverflow(int x, int y)
+        {
+            IntPtr h = OverflowHandle();
+            if (h != IntPtr.Zero) SetWindowPos(h, IntPtr.Zero, x, y, 0, 0, 0x0001 | 0x0004 | 0x0010);   // NOSIZE | NOZORDER | NOACTIVATE
+        }
+
+        public static string ForegroundClass()
+        {
+            StringBuilder sb = new StringBuilder(128);
+            GetClassName(GetForegroundWindow(), sb, 128);
+            return sb.ToString();
         }
 
         public static bool TaskbarIsVisible()
@@ -1956,6 +1997,10 @@ namespace DeskDock
         private bool _firstFrame = true;
         private PreviewForm _pv;
         private bool _tbShown;
+        private bool _ovfOpen, _ovfSeen;
+        private int _ovfMoves;
+        private long _ovfSince;
+        private IntPtr _ovfPrev;
         private long _tbLeave, _gridClick;
         private const int TbHotId = 0x0DD2;
         private string _pvKey, _pvSig;
@@ -1992,7 +2037,7 @@ namespace DeskDock
             get
             {
                 CreateParams cp = base.CreateParams;
-                cp.ExStyle |= 0x80000 | 0x80; // WS_EX_LAYERED | WS_EX_TOOLWINDOW
+                cp.ExStyle |= 0x80000 | 0x80 | 0x08000000; // WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE（点击程序坞不抢走当前窗口的焦点）
                 return cp;
             }
         }
@@ -2831,6 +2876,7 @@ namespace DeskDock
             UpdateHover();
             UpdatePreview();
             WatchTaskbar();
+            WatchOverflow();
             ComputeTargets();
             bool moved = Animate();
             if (moved || _dirty)
@@ -2948,6 +2994,7 @@ namespace DeskDock
                 return;
             }
             if (!_tbShown) return;
+            if (Native.OverflowOpen()) { _tbLeave = 0; return; }     // 隐藏图标面板开着的时候，不要把任务栏收回去
             Rectangle tray;
             if (!Native.TrayRect(out tray)) return;
             Point c = Control.MousePosition;
@@ -2962,6 +3009,67 @@ namespace DeskDock
                 Native.TaskbarVisible(false);
                 PlaceDockSoon();
             }
+        }
+
+        // 直接打开系统托盘里“显示隐藏的图标”那个面板：Win+B 把焦点放到托盘，再按 Enter 展开；任务栏不用出来
+        private void OpenTrayOverflow()
+        {
+            if (Native.OverflowOpen()) { Native.KeyChord(0x1B); return; }
+            _ovfPrev = _lastFg;
+            _ovfOpen = true;
+            _ovfSeen = false;
+            _ovfSince = _clock.ElapsedMilliseconds;
+            Program.Mark("overflow: fg before Win+B = " + Native.ForegroundClass());
+            Native.KeyChord(0x5B, 0x42);
+            System.Windows.Forms.Timer t = new System.Windows.Forms.Timer();
+            t.Interval = 320;
+            t.Tick += delegate
+            {
+                t.Stop(); t.Dispose();
+                Program.Mark("overflow: fg before Enter = " + Native.ForegroundClass());
+                Native.KeyChord(0x0D);
+                System.Windows.Forms.Timer t2 = new System.Windows.Forms.Timer();
+                t2.Interval = 500;
+                t2.Tick += delegate { t2.Stop(); t2.Dispose(); Program.Mark("overflow: after Enter fg=" + Native.ForegroundClass() + " open=" + Native.OverflowOpen()); Program.Flush(); };
+                t2.Start();
+            };
+            t.Start();
+        }
+
+        // 面板关掉后，把焦点还给原来的窗口（否则焦点会留在看不见的任务栏上）
+        private void WatchOverflow()
+        {
+            if (!_ovfOpen) return;
+            if (Native.OverflowOpen())
+            {
+                if (!_ovfSeen) { _ovfSeen = true; _ovfMoves = 0; }
+                if (_ovfMoves < 12) { _ovfMoves++; PlaceOverflow(); }      // 面板刚出来的前几帧，连续把它挪到位（系统可能会把它弹回原处）
+                return;
+            }
+            if (!_ovfSeen && _clock.ElapsedMilliseconds - _ovfSince < 1800) return;
+            _ovfOpen = false;
+            _ovfSeen = false;
+            Program.Mark("overflow closed: fg=" + Native.ForegroundClass() + " prev=" + _ovfPrev);
+            if (_ovfPrev != IntPtr.Zero && Native.ForegroundClass() == "Shell_TrayWnd") Native.Activate(_ovfPrev);
+            Program.Flush();
+        }
+
+        // 把系统的“隐藏图标”面板放到程序坞里“^”按钮的正上方，不要压在程序坞上
+        private void PlaceOverflow()
+        {
+            Rectangle fr;
+            if (!Native.OverflowRect(out fr)) return;
+            DockItem st = StatusItem();
+            if (st == null) return;
+            List<Seg> segs = Segs(IconRect(st).Left);
+            float cx = fr.Left + fr.Width / 2f;
+            for (int i = 0; i < segs.Count; i++)
+                if (segs[i].Id == 5) cx = Left + segs[i].X + segs[i].W / 2f;
+            Rectangle scr = Screen.PrimaryScreen.Bounds;
+            int x = (int)Math.Max(scr.Left + 8, Math.Min(scr.Right - fr.Width - 8, cx - fr.Width / 2f));
+            int y = Top + (int)PillRect().Top - R(12) - fr.Height;
+            if (y < scr.Top + 8) y = scr.Top + 8;
+            if (x != fr.Left || y != fr.Top) Native.MoveOverflow(x, y);
         }
 
         private void GridClick()
@@ -3098,13 +3206,15 @@ namespace DeskDock
                 case 1: return R(30);
                 case 2: return R(30);
                 case 3: return R(76);
+                case 5: return R(26);
+                case 6: return R(28);
                 default: return R(70);
             }
         }
 
         private int[] SegIds()
         {
-            return _hasBattery ? new int[] { 0, 1, 2, 3, 4 } : new int[] { 0, 1, 2, 4 };
+            return _hasBattery ? new int[] { 5, 0, 1, 2, 3, 4, 6 } : new int[] { 5, 0, 1, 2, 4, 6 };
         }
 
         private void UpdateStatusMetrics()
@@ -3222,6 +3332,8 @@ namespace DeskDock
                 case 2: return "音量 " + (_muted ? "静音" : (int)Math.Round(_vol * 100f) + "%") + "（滚轮调节）";
                 case 3: return "电池 " + _batPct + "%" + (_charging ? "，已接通电源" : "");
                 case 4: return DateTime.Now.ToString("yyyy年M月d日 dddd") + "（点击打开通知和日历）";
+                case 5: return "显示隐藏的图标（后台程序）";
+                case 6: return "显示桌面（再点一次还原）";
             }
             return "";
         }
@@ -3241,6 +3353,12 @@ namespace DeskDock
                     break;
                 case 4:
                     Native.KeyChord(0x5B, 0x4E);
+                    break;
+                case 5:
+                    OpenTrayOverflow();
+                    break;
+                case 6:
+                    Native.KeyChord(0x5B, 0x44);
                     break;
             }
         }
@@ -3298,6 +3416,13 @@ namespace DeskDock
                             break;
                         case 3:
                             DrawBattery(g, pen.Width, sr);
+                            break;
+                        case 5:
+                            g.DrawLines(pen, new PointF[] { new PointF(cx - R(7), cy + R(3)), new PointF(cx, cy - R(4)), new PointF(cx + R(7), cy + R(3)) });
+                            break;
+                        case 6:
+                            g.DrawRectangle(pen, cx - R(9), cy - R(8), R(18), R(12));
+                            g.DrawLine(pen, cx - R(5), cy + R(8), cx + R(5), cy + R(8));
                             break;
                         default:
                             DrawText(g, _timeText, _fS1, new RectangleF(sr.X, cy - R(22), sr.Width, R(21)), ink, StringAlignment.Center);
