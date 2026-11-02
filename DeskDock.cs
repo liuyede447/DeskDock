@@ -725,9 +725,17 @@ namespace DeskDock
             }
         }
 
+        [DllImport("user32.dll")] private static extern void SwitchToThisWindow(IntPtr h, bool alt);
+        [DllImport("user32.dll")] private static extern bool BringWindowToTop(IntPtr h);
+
         public static void Activate(IntPtr h)
         {
-            if (IsIconic(h)) ShowWindow(h, 9);
+            if (IsIconic(h))
+            {
+                PostMessage(h, 0x0112, (IntPtr)0xF120, IntPtr.Zero);   // WM_SYSCOMMAND / SC_RESTORE
+                ShowWindow(h, 9);
+            }
+            else if (!IsWindowVisible(h)) ShowWindow(h, 5);
             uint pid;
             uint target = GetWindowThreadProcessId(h, out pid);
             uint me = GetCurrentThreadId();
@@ -736,7 +744,15 @@ namespace DeskDock
             bool a2 = fgT != me && fgT != target && AttachThreadInput(me, fgT, true);
             keybd_event(0x12, 0, 0, UIntPtr.Zero);      // 按一下 Alt，绕开前台锁
             keybd_event(0x12, 0, 2, UIntPtr.Zero);
+            SwitchToThisWindow(h, true);
             SetForegroundWindow(h);
+            BringWindowToTop(h);
+            if (GetForegroundWindow() != h)
+            {
+                SetWindowPos(h, (IntPtr)(-1), 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0040);    // 临时置顶
+                SetWindowPos(h, (IntPtr)(-2), 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0040);    // 再取消置顶
+                SetForegroundWindow(h);
+            }
             if (a2) AttachThreadInput(me, fgT, false);
             if (a1) AttachThreadInput(me, target, false);
         }
@@ -4417,6 +4433,25 @@ namespace DeskDock
             _search.Focus();
         }
 
+        private bool _menuUp;
+
+        // 点到面板外面（别的窗口 / 桌面）时自动关闭；右键菜单打开期间不算
+        protected override void OnDeactivate(EventArgs e)
+        {
+            base.OnDeactivate(e);
+            System.Windows.Forms.Timer t = new System.Windows.Forms.Timer();
+            t.Interval = 140;
+            t.Tick += delegate
+            {
+                t.Stop(); t.Dispose();
+                if (IsDisposed || _menuUp) return;
+                if (Form.ActiveForm == this || ContainsFocus) return;
+                if (Control.MouseButtons != MouseButtons.None) return;
+                Close();
+            };
+            t.Start();
+        }
+
         protected override void OnFormClosed(FormClosedEventArgs e)
         {
             _anim.Stop();
@@ -4599,6 +4634,11 @@ namespace DeskDock
                     _overIdx = -1;
                     Invalidate();
                 }
+                else if (!_rSide.Contains(e.Location) && !_rSearch.Contains(e.Location))
+                {
+                    Close();       // 点空白处关闭
+                    return;
+                }
             }
             else if (e.Button == MouseButtons.Right)
             {
@@ -4693,6 +4733,8 @@ namespace DeskDock
             if (_dock.IsPinned(entry.Path)) menu.Items.Add("从程序坞移出", null, delegate { _dock.Unpin(entry.Path); });
             else menu.Items.Add("固定到底部程序坞", null, delegate { _dock.Pin(entry); });
             menu.Items.Add("打开所在位置", null, delegate { Catalog.Reveal(entry.Path); });
+            _menuUp = true;
+            menu.Closed += delegate { _menuUp = false; };
             menu.Show(this, where);
         }
 
