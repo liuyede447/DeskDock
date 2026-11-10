@@ -47,10 +47,10 @@ namespace DeskDock
             bool created;
             Mutex single = new Mutex(true, "Local\\DeskDock_single_instance", out created);
             if (!created && !shot) return;
-            AppDomain.CurrentDomain.ProcessExit += delegate { Native.TaskbarRestore(); };
+            AppDomain.CurrentDomain.ProcessExit += delegate { if (!shot) Native.TaskbarRestore(); };
             try
             {
-                Native.TaskbarRestore();          // 启动时先还原一次，万一上次是被强行结束的
+                if (!shot) Native.TaskbarRestore();          // 启动时先还原一次，万一上次是被强行结束的
                 Native.SetProcessDpiAwarenessContext(new IntPtr(-4));
                 Application.EnableVisualStyles();
                 Application.SetCompatibleTextRenderingDefault(false);
@@ -79,12 +79,13 @@ namespace DeskDock
         public const int Doc = 4;
         public const int Image = 5;
         public const int Other = 6;
+        public const int Sys = 7;
 
-        public static readonly string[] Names = { "全部", "最近新增", "程序", "文件夹", "文档", "图片", "其他" };
+        public static readonly string[] Names = { "全部", "最近新增", "程序", "文件夹", "文档", "图片", "其他", "系统" };
 
         public static readonly Color[] Dots = {
             Color.FromArgb(200, 208, 220), Color.FromArgb(255, 159, 10), Color.FromArgb(10, 132, 255),
-            Color.FromArgb(255, 204, 0), Color.FromArgb(48, 209, 88), Color.FromArgb(191, 90, 242), Color.FromArgb(142, 150, 164)
+            Color.FromArgb(255, 204, 0), Color.FromArgb(48, 209, 88), Color.FromArgb(191, 90, 242), Color.FromArgb(142, 150, 164), Color.FromArgb(255, 69, 58)
         };
     }
 
@@ -95,6 +96,13 @@ namespace DeskDock
         public bool IsFolder;
         public int Kind;
         public DateTime Created;
+        public string Keys;        // 搜索别名（系统项）
+        public string Cmd, Args;   // 系统项要执行的命令
+        public string Glyph;       // 图标字体里的字符
+        public Color Tint;
+        public string Confirm;     // 需要确认时的提示
+
+        public bool IsSys { get { return Path != null && Path.StartsWith("sys:"); } }
 
         public bool IsNew
         {
@@ -1169,11 +1177,46 @@ namespace DeskDock
         // ---- 图标 ----
         private static readonly Dictionary<string, Bitmap> IconCache = new Dictionary<string, Bitmap>(StringComparer.OrdinalIgnoreCase);
 
+        [StructLayout(LayoutKind.Sequential)]
+        private struct ICONINFO
+        {
+            public bool fIcon;
+            public int xHotspot, yHotspot;
+            public IntPtr hbmMask, hbmColor;
+        }
+
+        [DllImport("user32.dll")] private static extern bool GetIconInfo(IntPtr hIcon, out ICONINFO info);
+        [DllImport("user32.dll")] private static extern IntPtr CreateIconIndirect(ref ICONINFO info);
+        // 带透明度和热点的光标，拖拽到别的程序时用
+        public static Cursor MakeCursor(Bitmap bmp, int hx, int hy)
+        {
+            IntPtr hIcon = bmp.GetHicon();
+            try
+            {
+                ICONINFO ii;
+                if (!GetIconInfo(hIcon, out ii)) return Cursors.Default;
+                ii.fIcon = false;
+                ii.xHotspot = hx;
+                ii.yHotspot = hy;
+                IntPtr h = CreateIconIndirect(ref ii);
+                if (ii.hbmMask != IntPtr.Zero) DeleteObject(ii.hbmMask);
+                if (ii.hbmColor != IntPtr.Zero) DeleteObject(ii.hbmColor);
+                return h == IntPtr.Zero ? Cursors.Default : new Cursor(h);
+            }
+            finally { DestroyIcon(hIcon); }
+        }
+
         public static Bitmap CachedIcon(string path, int size)
         {
             string key = size + "|" + path;
             Bitmap bmp;
             if (IconCache.TryGetValue(key, out bmp)) return bmp;
+            if (path.StartsWith("sys:"))
+            {
+                bmp = Catalog.SysIcon(path, size);
+                IconCache[key] = bmp;
+                return bmp;
+            }
             string disk = DiskIconFile(path, size);
             bmp = LoadDiskIcon(disk, size);
             if (bmp == null)
@@ -2153,9 +2196,12 @@ namespace DeskDock
         {
             base.OnShown(e);
             Program.Mark("OnShown begin");
-            Native.SetDesktopIconsVisible(false);
-            Native.SetTaskbarAutoHide(true);
-            ApplyTaskbarMode();
+            if (ShotDir == null)       // 自检截图是第二个实例，不能动系统的桌面图标和任务栏
+            {
+                Native.SetDesktopIconsVisible(false);
+                Native.SetTaskbarAutoHide(true);
+                ApplyTaskbarMode();
+            }
             Program.Mark("desktop icons hidden, taskbar autohide set");
             PlaceDock();
             Program.Mark("dock placed");
@@ -2179,15 +2225,18 @@ namespace DeskDock
             _tick.Stop();
             _runTimer.Stop();
             _statusTimer.Stop();
-            Native.TaskbarRestore();
+            if (ShotDir == null) Native.TaskbarRestore();
             ClosePreview();
             if (_desk != null) _desk.Close();
             Native.UnregisterHotKey(Handle, HotId);
             Native.UnregisterHotKey(Handle, TbHotId);
             Native.AppBarRemove(Handle);
             if (_notify != null) { _notify.Visible = false; _notify.Dispose(); }
-            Native.SetDesktopIconsVisible(true);
-            Native.SetTaskbarAutoHide(false);
+            if (ShotDir == null)
+            {
+                Native.SetDesktopIconsVisible(true);
+                Native.SetTaskbarAutoHide(false);
+            }
             base.OnFormClosed(e);
         }
 
@@ -2765,9 +2814,30 @@ namespace DeskDock
             return total + (n - 1) * _gap + Dividers() * _div;
         }
 
+        private int _nomBase, _nomIn, _nomGap, _nomDiv;
+
+        // 图标太多放不下时，整体等比缩小（图标、间距、内边距一起），并给放大效果预留余量
+        private void FitSizes(int screenW)
+        {
+            if (_nomBase == 0) { _nomBase = _baseSz; _nomIn = _in; _nomGap = _gap; _nomDiv = _div; }
+            int avail = screenW - R(16);
+            float f = 1f;
+            for (; f >= 0.45f; f -= 0.02f)
+            {
+                _baseSz = Math.Max(R(20), (int)(_nomBase * f));
+                _in = Math.Max(R(5), (int)(_nomIn * f));
+                _gap = Math.Max(R(3), (int)(_nomGap * f));
+                _div = Math.Max(R(8), (int)(_nomDiv * f));
+                int slack = (int)(_baseSz * (MaxScale - 1f) * 2.4f);
+                if (BaseTotal() + _in * 2 + slack <= avail) break;
+            }
+            _pillH = _baseSz + _in * 2;
+        }
+
         private void PlaceDock()
         {
             Rectangle screen = Screen.PrimaryScreen.Bounds;
+            FitSizes(screen.Width);
             _w = Math.Min(screen.Width - R(16), BaseTotal() + _in * 2 + R(360));
             _h = R(176);
             int left = screen.Left + (screen.Width - _w) / 2;
@@ -4093,14 +4163,18 @@ namespace DeskDock
                             break;
                         case 3:
                             SaveShot("3_pad_apps.png", Screen.PrimaryScreen.Bounds);
-                            if (_launch != null) _launch.SetSearch("deskdock");
+                            if (_launch != null) _launch.SetCategory(Kind.Sys);
                             break;
                         case 4:
-                            SaveShot("4_search.png", Screen.PrimaryScreen.Bounds);
-                            if (_launch != null) _launch.SetSearch("ccs");
+                            SaveShot("4_pad_sys.png", Screen.PrimaryScreen.Bounds);
+                            if (_launch != null) _launch.SetSearch("关机");
                             break;
                         case 5:
-                            SaveShot("5_search_ccs.png", Screen.PrimaryScreen.Bounds);
+                            SaveShot("5_search_shutdown.png", Screen.PrimaryScreen.Bounds);
+                            if (_launch != null) _launch.SetSearch("设置");
+                            break;
+                        case 6:
+                            SaveShot("6_search_settings.png", Screen.PrimaryScreen.Bounds);
                             t.Stop();
                             Close();
                             break;
@@ -4142,8 +4216,8 @@ namespace DeskDock
         private readonly TextBox _search = new TextBox();
         private readonly System.Windows.Forms.Timer _anim = new System.Windows.Forms.Timer();
         private readonly float _s;
-        private readonly int[] _rowKinds = { Kind.All, Kind.New, -1, Kind.App, Kind.Folder, Kind.Doc, Kind.Image, Kind.Other };
-        private readonly Rectangle[] _rowRects = new Rectangle[8];
+        private readonly int[] _rowKinds = { Kind.All, Kind.New, -1, Kind.App, Kind.Folder, Kind.Doc, Kind.Image, Kind.Other, Kind.Sys };
+        private readonly Rectangle[] _rowRects = new Rectangle[9];
         private readonly Font _fName, _fSmall, _fRow, _fTitle, _fBadge;
         private readonly StringFormat _nameFormat = new StringFormat(StringFormatFlags.LineLimit);
 
@@ -4319,11 +4393,12 @@ namespace DeskDock
 
         private string Query { get { return _search.Text.Trim(); } }
 
-        private bool CanReorder { get { return Query.Length == 0 && _cat != Kind.New; } }
+        private bool CanReorder { get { return Query.Length == 0 && _cat != Kind.New && _cat != Kind.Sys; } }
 
         private int Count(int kind)
         {
             if (kind == Kind.All) return _order.Count;
+            if (kind == Kind.Sys) return Catalog.SysEntries().Count;
             int n = 0;
             for (int i = 0; i < _order.Count; i++)
             {
@@ -4351,6 +4426,18 @@ namespace DeskDock
                 }
                 for (int i = 0; i < _startList.Count; i++)
                     if (!have.Contains(_startList[i].Name) && _startList[i].Name.IndexOf(q, StringComparison.OrdinalIgnoreCase) >= 0) _view.Add(_startList[i]);
+                List<AppEntry> sys = Catalog.SysEntries();
+                for (int i = 0; i < sys.Count; i++)
+                {
+                    if (have.Contains(sys[i].Name)) continue;
+                    bool dup = false;
+                    for (int j = 0; j < _startList.Count && !dup; j++) dup = string.Equals(_startList[j].Name, sys[i].Name, StringComparison.OrdinalIgnoreCase);
+                    if (!dup && Catalog.SysMatch(sys[i], q)) _view.Add(sys[i]);
+                }
+            }
+            else if (_cat == Kind.Sys)
+            {
+                _view.AddRange(Catalog.SysEntries());
             }
             else if (_cat == Kind.All)
             {
@@ -4588,7 +4675,7 @@ namespace DeskDock
             if (q.Length > 0) left = "搜索结果 " + _view.Count + " 项";
             else left = Kind.Names[_cat] + " · " + _view.Count + " 项";
             TextRenderer.DrawText(g, left, _fSmall, new Rectangle(_rView.X, H - R(42), R(260), R(28)), Color.FromArgb(190, 255, 255, 255), TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
-            TextRenderer.DrawText(g, "点击打开 · 拖动排序 · 拖到程序坞固定 · 右键更多", _fSmall, new Rectangle(_rView.X + R(220), H - R(42), _rView.Width - R(220), R(28)), Color.FromArgb(150, 255, 255, 255), TextFormatFlags.Right | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
+            TextRenderer.DrawText(g, (_cat == Kind.Sys && q.Length == 0) ? "点击执行 · 关机重启会先确认" : "点击打开 · 拖动排序 · 拖到程序坞固定 · 拖到聊天窗口发送 · 右键更多", _fSmall, new Rectangle(_rView.X + R(220), H - R(42), _rView.Width - R(220), R(28)), Color.FromArgb(150, 255, 255, 255), TextFormatFlags.Right | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
 
             // 拖动时跟随鼠标的图标
             if (_downIdx >= 0 && _moved && _downIdx < _view.Count)
@@ -4654,6 +4741,11 @@ namespace DeskDock
             if (_downIdx >= 0 && e.Button == MouseButtons.Left)
             {
                 if (!_moved && Math.Abs(e.X - _down.X) + Math.Abs(e.Y - _down.Y) > R(7)) _moved = true;
+                if (_moved && !ClientRectangle.Contains(e.Location) && _downIdx < _view.Count && !_view[_downIdx].IsSys)
+                {
+                    ExternalDrag(_view[_downIdx]);
+                    return;
+                }
                 if (_moved)
                 {
                     _overIdx = CanReorder ? HitTile(e.Location) : -1;
@@ -4695,13 +4787,12 @@ namespace DeskDock
                     AppEntry item = _view[from];
                     if (!moved)
                     {
-                        Catalog.Open(item);
-                        Close();
+                        RunEntry(item);
                         return;
                     }
                     if (_dock.DropZone().Contains(Control.MousePosition))
                     {
-                        _dock.Pin(item);
+                        if (!item.IsSys) _dock.Pin(item);
                     }
                     else if (_overIdx >= 0 && _overIdx != from && _overIdx < _view.Count && CanReorder)
                     {
@@ -4713,6 +4804,98 @@ namespace DeskDock
                 Invalidate();
             }
             base.OnMouseUp(e);
+        }
+
+        private void RunEntry(AppEntry item)
+        {
+            if (item.IsSys && !string.IsNullOrEmpty(item.Confirm))
+            {
+                _menuUp = true;
+                DialogResult r = MessageBox.Show(this, item.Confirm, "DeskDock", MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2);
+                _menuUp = false;
+                if (r != DialogResult.Yes) return;
+            }
+            Catalog.Open(item);
+            Close();
+        }
+
+        // ---------- 拖出到别的程序（聊天框、资源管理器……） ----------
+
+        private Cursor _curCopy, _curNo;
+        private bool _extDrag;
+
+        private Cursor DragCursor(Bitmap icon, bool ok)
+        {
+            int sz = R(48);
+            using (Bitmap b = new Bitmap(sz + R(14), sz + R(14), PixelFormat.Format32bppArgb))
+            {
+                using (Graphics g = Graphics.FromImage(b))
+                {
+                    g.SmoothingMode = SmoothingMode.AntiAlias;
+                    g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                    if (icon != null) Gfx.DrawAlpha(g, icon, new RectangleF(0, 0, sz, sz), ok ? 0.95f : 0.45f);
+                    if (ok)
+                    {
+                        float c = R(10);
+                        Gfx.Fill(g, Color.FromArgb(255, 48, 209, 88), new RectangleF(sz - c + R(4), sz - c + R(4), c * 2, c * 2), c);
+                        using (Pen pen = new Pen(Color.White, Math.Max(2f, 2f * _s)))
+                        {
+                            float cx = sz + R(4), cy = sz + R(4);
+                            g.DrawLine(pen, cx - R(5), cy, cx + R(5), cy);
+                            g.DrawLine(pen, cx, cy - R(5), cx, cy + R(5));
+                        }
+                    }
+                }
+                return Native.MakeCursor(b, sz / 2, sz / 2);
+            }
+        }
+
+        private void ExternalDrag(AppEntry item)
+        {
+            if (!File.Exists(item.Path) && !Directory.Exists(item.Path)) return;
+            _downIdx = -1;
+            _moved = false;
+            _overIdx = -1;
+            Bitmap icon = Native.CachedIcon(item.Path, _iconLoad);
+            _curCopy = DragCursor(icon, true);
+            _curNo = DragCursor(icon, false);
+            DataObject data = new DataObject();
+            data.SetData(DataFormats.FileDrop, new string[] { item.Path });
+            Capture = false;
+            _extDrag = true;
+            _menuUp = true;
+            Hide();        // 让出屏幕，露出底下的聊天窗口等
+            DragDropEffects fx;
+            try { fx = DoDragDrop(data, DragDropEffects.Copy); }
+            catch { fx = DragDropEffects.None; }
+            _extDrag = false;
+            _menuUp = false;
+            _curCopy = null;
+            _curNo = null;
+            if (IsDisposed) return;
+            if (_dock.DropZone().Contains(Control.MousePosition))
+            {
+                _dock.Pin(item);
+                Close();
+                return;
+            }
+            if (fx != DragDropEffects.None) { Close(); return; }
+            // 没放到任何地方（或被取消）：把面板请回来
+            Show();
+            Activate();
+            LayoutTiles();
+            Invalidate();
+        }
+
+        protected override void OnGiveFeedback(GiveFeedbackEventArgs e)
+        {
+            if (_extDrag && _curCopy != null)
+            {
+                e.UseDefaultCursors = false;
+                Cursor.Current = e.Effect == DragDropEffects.None ? _curNo : _curCopy;
+                return;
+            }
+            base.OnGiveFeedback(e);
         }
 
         private void MoveEntry(AppEntry item, AppEntry target)
@@ -4729,10 +4912,11 @@ namespace DeskDock
         {
             ContextMenuStrip menu = new ContextMenuStrip();
             menu.Font = new Font("Microsoft YaHei UI", 9f);
-            menu.Items.Add("打开", null, delegate { Catalog.Open(entry); Close(); });
-            if (_dock.IsPinned(entry.Path)) menu.Items.Add("从程序坞移出", null, delegate { _dock.Unpin(entry.Path); });
+            menu.Items.Add(entry.IsSys ? "执行" : "打开", null, delegate { RunEntry(entry); });
+            if (entry.IsSys) { }
+            else if (_dock.IsPinned(entry.Path)) menu.Items.Add("从程序坞移出", null, delegate { _dock.Unpin(entry.Path); });
             else menu.Items.Add("固定到底部程序坞", null, delegate { _dock.Pin(entry); });
-            menu.Items.Add("打开所在位置", null, delegate { Catalog.Reveal(entry.Path); });
+            if (!entry.IsSys) menu.Items.Add("打开所在位置", null, delegate { Catalog.Reveal(entry.Path); });
             _menuUp = true;
             menu.Closed += delegate { _menuUp = false; };
             menu.Show(this, where);
@@ -4748,8 +4932,7 @@ namespace DeskDock
             }
             else if (e.KeyCode == Keys.Enter && _view.Count > 0)
             {
-                Catalog.Open(_view[0]);
-                Close();
+                RunEntry(_view[0]);
                 e.Handled = true;
             }
             else if (e.KeyCode == Keys.PageDown) { _scrollT += _rView.Height * 0.8f; ClampScroll(); e.Handled = true; }
@@ -4924,6 +5107,129 @@ namespace DeskDock
 
         public static Action SelfOpen;
 
+        // ---------- 系统命令与 Windows 自带工具 ----------
+
+        [DllImport("user32.dll")] private static extern bool LockWorkStation();
+        [DllImport("powrprof.dll")] private static extern bool SetSuspendState(bool hibernate, bool force, bool disableWakeEvent);
+
+        private static List<AppEntry> _sys;
+        private static string _glyphFont;
+
+        public static List<AppEntry> SysEntries()
+        {
+            if (_sys != null) return _sys;
+            List<AppEntry> l = new List<AppEntry>();
+            Color red = Color.FromArgb(255, 69, 58), orange = Color.FromArgb(255, 149, 0), blue = Color.FromArgb(10, 132, 255);
+            Color teal = Color.FromArgb(48, 176, 199), slate = Color.FromArgb(110, 122, 142), green = Color.FromArgb(48, 209, 88), purple = Color.FromArgb(175, 82, 222);
+            // 电源
+            Sys(l, "shutdown", "关机", "shutdown poweroff power off 关闭电脑 guanji gj", "\uE7E8", red, "shutdown.exe", "/s /t 0", "确定要关机吗？\n未保存的内容会丢失。");
+            Sys(l, "restart", "重启", "restart reboot 重新启动 chongqi cq", "\uE72C", orange, "shutdown.exe", "/r /t 0", "确定要重启电脑吗？\n未保存的内容会丢失。");
+            Sys(l, "sleep", "睡眠", "sleep suspend 待机 shuimian sm", "\uE708", purple, "@sleep", null, null);
+            Sys(l, "hibernate", "休眠", "hibernate 休眠 xiumian xm", "\uE823", purple, "shutdown.exe", "/h", null);
+            Sys(l, "lock", "锁屏", "lock 锁定 锁定电脑 suoping sp", "\uE72E", blue, "@lock", null, null);
+            Sys(l, "signout", "注销", "logoff logout signout sign out 退出登录 切换用户 zhuxiao zx", "\uF3B1", orange, "shutdown.exe", "/l", "确定要注销当前账户吗？\n未保存的内容会丢失。");
+            // 设置页
+            Sys(l, "settings", "Windows 设置", "settings 设置 shezhi sz", "\uE713", blue, "ms-settings:", null, null);
+            Sys(l, "wifi", "WLAN 与网络设置", "wifi wlan network 无线 网络 wangluo wl", "\uE701", blue, "ms-settings:network-wifi", null, null);
+            Sys(l, "bluetooth", "蓝牙和设备", "bluetooth 蓝牙 lanya ly 设备", "\uE702", blue, "ms-settings:bluetooth", null, null);
+            Sys(l, "display", "显示设置", "display 屏幕 分辨率 亮度 缩放 xianshi xs", "\uE7F4", blue, "ms-settings:display", null, null);
+            Sys(l, "sound", "声音设置", "sound audio volume 音量 声音 shengyin sy", "\uE767", blue, "ms-settings:sound", null, null);
+            Sys(l, "personalize", "个性化", "personalization theme 主题 壁纸 背景 gexinghua gxh", "\uE771", blue, "ms-settings:personalization", null, null);
+            Sys(l, "apps", "已安装的应用", "apps features 卸载 应用 程序 yingyong yy", "\uE71D", blue, "ms-settings:appsfeatures", null, null);
+            Sys(l, "defaultapps", "默认应用", "default apps 默认 打开方式 morenyingyong", "\uE8A1", blue, "ms-settings:defaultapps", null, null);
+            Sys(l, "startupapps", "开机启动应用", "startup 启动项 自启 kaiji 开机", "\uE7E8", blue, "ms-settings:startupapps", null, null);
+            Sys(l, "storage", "存储空间", "storage disk space 磁盘空间 清理 cunchu cc", "\uE8B7", blue, "ms-settings:storagesense", null, null);
+            Sys(l, "power", "电源和电池", "power battery 电池 电源 休眠时间 dianyuan dy", "\uEBA0", green, "ms-settings:powersleep", null, null);
+            Sys(l, "update", "Windows 更新", "windows update 更新 gengxin gx", "\uE895", green, "ms-settings:windowsupdate", null, null);
+            Sys(l, "privacy", "隐私和安全性", "privacy security 隐私 安全 yinsi ys", "\uEA18", slate, "ms-settings:privacy", null, null);
+            Sys(l, "datetime", "日期和时间", "date time 时间 日期 时区 shijian sj", "\uE775", blue, "ms-settings:dateandtime", null, null);
+            Sys(l, "about", "关于本机", "about system info 配置 版本 guanyu gy", "\uE946", slate, "ms-settings:about", null, null);
+            Sys(l, "notify", "通知设置", "notifications 通知 tongzhi tz", "\uE7E7", blue, "ms-settings:notifications", null, null);
+            // 工具
+            Sys(l, "taskmgr", "任务管理器", "task manager taskmgr 进程 结束任务 renwuguanliqi rwglq", "\uE9D9", teal, "taskmgr", null, null);
+            Sys(l, "control", "控制面板", "control panel 控制面板 kongzhimianban kzmb", "\uE9E9", slate, "control", null, null);
+            Sys(l, "devmgmt", "设备管理器", "device manager devmgmt 驱动 shebeiguanliqi sbglq", "\uE772", slate, "devmgmt.msc", null, null);
+            Sys(l, "diskmgmt", "磁盘管理", "disk management diskmgmt 分区 cipanguanli cpgl", "\uEDA2", slate, "diskmgmt.msc", null, null);
+            Sys(l, "services", "服务", "services.msc 服务 fuwu fw", "\uE9F3", slate, "services.msc", null, null);
+            Sys(l, "eventvwr", "事件查看器", "event viewer eventvwr 日志 shijianchakanqi", "\uE81C", slate, "eventvwr.msc", null, null);
+            Sys(l, "compmgmt", "计算机管理", "computer management compmgmt jisuanjiguanli", "\uE7F8", slate, "compmgmt.msc", null, null);
+            Sys(l, "regedit", "注册表编辑器", "registry regedit 注册表 zhuceibiao zcb", "\uE8A5", slate, "regedit", null, null);
+            Sys(l, "msinfo", "系统信息", "msinfo32 system information 硬件 xitongxinxi", "\uE946", slate, "msinfo32", null, null);
+            Sys(l, "resmon", "资源监视器", "resource monitor resmon 性能 cpu 内存 ziyuan", "\uE9D9", teal, "resmon", null, null);
+            Sys(l, "cmd", "命令提示符", "cmd command prompt 命令行 mingling", "\uE756", slate, "cmd.exe", null, null);
+            Sys(l, "powershell", "PowerShell", "powershell ps 终端 terminal", "\uE756", slate, "powershell.exe", null, null);
+            Sys(l, "ncpa", "网络连接", "network connections ncpa 网卡 适配器 wangluolianjie", "\uE839", teal, "ncpa.cpl", null, null);
+            Sys(l, "appwiz", "程序和功能", "programs and features appwiz 卸载程序 chengxuhegongneng", "\uE71D", slate, "appwiz.cpl", null, null);
+            Sys(l, "envvars", "环境变量", "environment variables path 环境变量 huanjingbianliang hjbl", "\uE713", slate, "rundll32.exe", "sysdm.cpl,EditEnvironmentVariables", null);
+            Sys(l, "firewall", "Windows 防火墙", "firewall 防火墙 fanghuoqiang fhq", "\uE83D", orange, "firewall.cpl", null, null);
+            Sys(l, "cleanmgr", "磁盘清理", "disk cleanup cleanmgr 清理垃圾 laji qingli", "\uE74D", teal, "cleanmgr", null, null);
+            Sys(l, "snip", "截图", "snipping screenshot screenclip 截屏 jietu jt", "\uE722", teal, "ms-screenclip:", null, null);
+            Sys(l, "recycle", "回收站", "recycle bin 回收站 huishouzhan hsz", "\uE74D", slate, "explorer.exe", "shell:RecycleBinFolder", null);
+            Sys(l, "thispc", "此电脑", "this pc computer my computer 我的电脑 cidiannao cdn", "\uE7F8", slate, "explorer.exe", "shell:MyComputerFolder", null);
+            _sys = l;
+            return l;
+        }
+
+        private static void Sys(List<AppEntry> l, string id, string name, string keys, string glyph, Color tint, string cmd, string args, string confirm)
+        {
+            AppEntry e = new AppEntry();
+            e.Path = "sys:" + id;
+            e.Name = name;
+            e.Keys = keys;
+            e.Glyph = glyph;
+            e.Tint = tint;
+            e.Cmd = cmd;
+            e.Args = args;
+            e.Confirm = confirm;
+            e.Kind = Kind.Sys;
+            e.Created = DateTime.MinValue;
+            l.Add(e);
+        }
+
+        public static bool SysMatch(AppEntry e, string q)
+        {
+            if (e.Name.IndexOf(q, StringComparison.OrdinalIgnoreCase) >= 0) return true;
+            return e.Keys != null && e.Keys.IndexOf(q, StringComparison.OrdinalIgnoreCase) >= 0;
+        }
+
+        public static Bitmap SysIcon(string path, int size)
+        {
+            AppEntry e = null;
+            List<AppEntry> l = SysEntries();
+            for (int i = 0; i < l.Count; i++) if (l[i].Path == path) { e = l[i]; break; }
+            if (e == null) return null;
+            if (_glyphFont == null)
+            {
+                _glyphFont = "Segoe MDL2 Assets";
+                try
+                {
+                    using (System.Drawing.Text.InstalledFontCollection fc = new System.Drawing.Text.InstalledFontCollection())
+                        foreach (FontFamily f in fc.Families) if (f.Name == "Segoe Fluent Icons") { _glyphFont = f.Name; break; }
+                }
+                catch { }
+            }
+            Bitmap bmp = new Bitmap(size, size, PixelFormat.Format32bppPArgb);
+            using (Graphics g = Graphics.FromImage(bmp))
+            {
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
+                RectangleF r = new RectangleF(size * 0.04f, size * 0.04f, size * 0.92f, size * 0.92f);
+                Color top = Color.FromArgb(Math.Min(255, e.Tint.R + 46), Math.Min(255, e.Tint.G + 46), Math.Min(255, e.Tint.B + 46));
+                Color bot = Color.FromArgb(Math.Max(0, e.Tint.R - 36), Math.Max(0, e.Tint.G - 36), Math.Max(0, e.Tint.B - 36));
+                using (GraphicsPath gp = Gfx.Round(r.X, r.Y, r.Width, r.Height, size * 0.23f))
+                using (LinearGradientBrush lb = new LinearGradientBrush(r, top, bot, 90f))
+                    g.FillPath(lb, gp);
+                using (Font f = new Font(_glyphFont, size * 0.46f, FontStyle.Regular, GraphicsUnit.Pixel))
+                using (StringFormat sf = new StringFormat())
+                {
+                    sf.Alignment = StringAlignment.Center;
+                    sf.LineAlignment = StringAlignment.Center;
+                    g.DrawString(e.Glyph, f, Brushes.White, new RectangleF(0, size * 0.02f, size, size), sf);
+                }
+            }
+            return bmp;
+        }
+
         public static void Open(AppEntry entry)
         {
             if (string.Equals(entry.Path, Application.ExecutablePath, StringComparison.OrdinalIgnoreCase))
@@ -4934,7 +5240,15 @@ namespace DeskDock
             try
             {
                 ProcessStartInfo psi = new ProcessStartInfo();
-                psi.FileName = entry.Path;
+                if (entry.IsSys)
+                {
+                    if (entry.Cmd == "@lock") { LockWorkStation(); return; }
+                    if (entry.Cmd == "@sleep") { SetSuspendState(false, true, false); return; }
+                    psi.FileName = entry.Cmd;
+                    if (!string.IsNullOrEmpty(entry.Args)) psi.Arguments = entry.Args;
+                    if (entry.Cmd == "shutdown.exe") { psi.CreateNoWindow = true; psi.WindowStyle = ProcessWindowStyle.Hidden; }
+                }
+                else psi.FileName = entry.Path;
                 psi.UseShellExecute = true;
                 Process.Start(psi);
             }
