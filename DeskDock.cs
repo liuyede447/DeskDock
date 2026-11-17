@@ -1235,9 +1235,28 @@ namespace DeskDock
             DateTime t;
             try { t = File.GetLastWriteTimeUtc(path); }
             catch { t = DateTime.MinValue; }
+            long extra = 0;
+            if (path.EndsWith(".lnk", StringComparison.OrdinalIgnoreCase))
+            {
+                // 快捷方式本身不变，但它指向的程序/图标文件换了图标（程序更新、换了新图标）时，缓存也要跟着失效
+                try
+                {
+                    string iconFile; int iconIndex; string target;
+                    if (TryReadShortcut(path, out iconFile, out iconIndex, out target))
+                    {
+                        string src = !string.IsNullOrEmpty(iconFile) ? iconFile : target;
+                        if (!string.IsNullOrEmpty(src))
+                        {
+                            src = Environment.ExpandEnvironmentVariables(src);
+                            if (File.Exists(src)) extra = File.GetLastWriteTimeUtc(src).Ticks;
+                        }
+                    }
+                }
+                catch { }
+            }
             using (MD5 md5 = MD5.Create())
             {
-                byte[] h = md5.ComputeHash(Encoding.UTF8.GetBytes(path.ToLowerInvariant() + "|" + size + "|" + t.Ticks));
+                byte[] h = md5.ComputeHash(Encoding.UTF8.GetBytes(path.ToLowerInvariant() + "|" + size + "|" + t.Ticks + "|" + extra));
                 return System.IO.Path.Combine(DataDir, "iconcache", BitConverter.ToString(h).Replace("-", "") + ".png");
             }
         }
@@ -2266,6 +2285,7 @@ namespace DeskDock
                 {
                     string path = lines[i].Trim();
                     if (path.Length == 0 || !File.Exists(path) && !Directory.Exists(path)) continue;
+                    if (Catalog.IsDeadShortcut(path)) continue;
                     _pins.Add(Catalog.MakeEntry(path, false));
                 }
                 return;
@@ -5021,9 +5041,24 @@ namespace DeskDock
                     string ext = Path.GetExtension(name).ToLowerInvariant();
                     if (folder || ext != ".lnk" && ext != ".exe" && ext != ".msi") continue;
                 }
+                if (IsDeadShortcut(path)) continue;
                 if (!paths.Add(path)) continue;
                 list.Add(MakeEntry(path));
             }
+        }
+
+        // 程序已经卸载、只剩下一个指向不存在文件的快捷方式
+        public static bool IsDeadShortcut(string path)
+        {
+            if (!path.EndsWith(".lnk", StringComparison.OrdinalIgnoreCase)) return false;
+            try
+            {
+                string t = Native.ShortcutTarget(path);
+                if (string.IsNullOrEmpty(t)) return false;
+                t = Environment.ExpandEnvironmentVariables(t);
+                return !File.Exists(t) && !Directory.Exists(t);
+            }
+            catch { return false; }
         }
 
         private static readonly string[] Junk = { "uninstall", "卸载", "readme", "help", "帮助", "license", "说明", "manual", "website", "官网", "release notes" };
@@ -5042,6 +5077,7 @@ namespace DeskDock
                 for (int j = 0; j < Junk.Length; j++)
                     if (name.IndexOf(Junk[j], StringComparison.OrdinalIgnoreCase) >= 0) { junk = true; break; }
                 if (junk || names.Contains(name)) continue;
+                if (IsDeadShortcut(files[i])) continue;
                 AppEntry e = MakeEntry(files[i]);
                 if (e.Kind != Kind.App) continue;
                 if (!paths.Add(files[i])) continue;
