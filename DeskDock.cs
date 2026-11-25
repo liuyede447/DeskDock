@@ -976,6 +976,8 @@ namespace DeskDock
                 psi.RedirectStandardError = true;
                 using (System.Diagnostics.Process p = System.Diagnostics.Process.Start(psi))
                 {
+                    p.ErrorDataReceived += delegate { };
+                    p.BeginErrorReadLine();
                     output = p.StandardOutput.ReadToEnd();
                     if (!p.WaitForExit(8000)) { try { p.Kill(); } catch { } return -1; }
                     return p.ExitCode;
@@ -2324,7 +2326,13 @@ namespace DeskDock
                 ticks++;
                 if (Native.ShellReady())
                 {
-                    if (readyAt < 0) { readyAt = ticks; Program.Mark("shell appeared, hiding again"); }
+                    if (readyAt < 0)
+                    {
+                        readyAt = ticks;
+                        Program.Mark("shell appeared, hiding again");
+                        ApplyMode();                                            // 程序坞占位（AppBar）也得等任务栏出现才注册得上
+                        if (Settings.ClockOn && _desk != null) _desk.Apply();   // 桌面时钟要挂到桌面窗口后面
+                    }
                     Native.SetDesktopIconsVisible(false);
                     Native.SetTaskbarAutoHide(true);
                     ApplyTaskbarMode();
