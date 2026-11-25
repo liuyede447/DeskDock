@@ -43,6 +43,11 @@ namespace DeskDock
                 Native.TaskbarRestore();
                 return;
             }
+            if (args.Length >= 1 && (args[0] == "--autostart-on" || args[0] == "--autostart-off"))
+            {
+                Native.AutoStartSet(Application.ExecutablePath, args[0] == "--autostart-on");
+                return;
+            }
             bool shot = args.Length >= 2 && args[0] == "--shot";
             bool created;
             Mutex single = new Mutex(true, "Local\\DeskDock_single_instance", out created);
@@ -566,6 +571,12 @@ namespace DeskDock
             return FindWindowEx(def, IntPtr.Zero, "SysListView32", "FolderView");
         }
 
+        // 资源管理器的任务栏和桌面都已经建好了（登录时启动得比它还早，就得等）
+        public static bool ShellReady()
+        {
+            return FindWindow("Shell_TrayWnd", null) != IntPtr.Zero && DesktopListView() != IntPtr.Zero;
+        }
+
         public static void SetDesktopIconsVisible(bool visible)
         {
             try
@@ -950,21 +961,82 @@ namespace DeskDock
             get { return System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Startup), "DeskDock.lnk"); }
         }
 
+        // 开机自启用“登录时运行”的计划任务：登录那一刻就启动，不用排在资源管理器逐个执行的自启队列后面
+        private const string TaskName = "DeskDock";
+
+        private static int Schtasks(string args, out string output)
+        {
+            output = "";
+            try
+            {
+                System.Diagnostics.ProcessStartInfo psi = new System.Diagnostics.ProcessStartInfo("schtasks.exe", args);
+                psi.UseShellExecute = false;
+                psi.CreateNoWindow = true;
+                psi.RedirectStandardOutput = true;
+                psi.RedirectStandardError = true;
+                using (System.Diagnostics.Process p = System.Diagnostics.Process.Start(psi))
+                {
+                    output = p.StandardOutput.ReadToEnd();
+                    if (!p.WaitForExit(8000)) { try { p.Kill(); } catch { } return -1; }
+                    return p.ExitCode;
+                }
+            }
+            catch { return -1; }
+        }
+
         public static bool AutoStartOn(string exe)
         {
             try
             {
+                string xml;
+                if (Schtasks("/query /tn \"" + TaskName + "\" /xml", out xml) == 0)
+                    return xml.IndexOf(System.IO.Path.GetFileName(exe), StringComparison.OrdinalIgnoreCase) >= 0;
                 if (!File.Exists(StartupLnk)) return false;
                 return string.Equals(ShortcutTarget(StartupLnk), exe, StringComparison.OrdinalIgnoreCase);
             }
             catch { return false; }
         }
 
+        private static bool TaskCreate(string exe)
+        {
+            string tmp = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "deskdock-task.xml");
+            try
+            {
+                string user = System.Security.SecurityElement.Escape(System.Security.Principal.WindowsIdentity.GetCurrent().Name);
+                string xml =
+                    "<?xml version=\"1.0\" encoding=\"UTF-16\"?>\r\n" +
+                    "<Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">" +
+                    "<Triggers><LogonTrigger><Enabled>true</Enabled><UserId>" + user + "</UserId></LogonTrigger></Triggers>" +
+                    "<Principals><Principal id=\"Author\"><UserId>" + user + "</UserId><LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel></Principal></Principals>" +
+                    "<Settings><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy><DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>" +
+                    "<StopIfGoingOnBatteries>false</StopIfGoingOnBatteries><AllowHardTerminate>true</AllowHardTerminate><StartWhenAvailable>true</StartWhenAvailable>" +
+                    "<ExecutionTimeLimit>PT0S</ExecutionTimeLimit><Priority>4</Priority><Enabled>true</Enabled></Settings>" +
+                    "<Actions Context=\"Author\"><Exec><Command>" + System.Security.SecurityElement.Escape(exe) + "</Command>" +
+                    "<WorkingDirectory>" + System.Security.SecurityElement.Escape(System.IO.Path.GetDirectoryName(exe)) + "</WorkingDirectory></Exec></Actions></Task>";
+                File.WriteAllText(tmp, xml, Encoding.Unicode);
+                string o;
+                return Schtasks("/create /tn \"" + TaskName + "\" /xml \"" + tmp + "\" /f", out o) == 0;
+            }
+            catch { return false; }
+            finally { try { File.Delete(tmp); } catch { } }
+        }
+
         public static void AutoStartSet(string exe, bool on)
         {
             try
             {
-                if (!on) { if (File.Exists(StartupLnk)) File.Delete(StartupLnk); return; }
+                if (!on)
+                {
+                    string o;
+                    Schtasks("/delete /tn \"" + TaskName + "\" /f", out o);
+                    if (File.Exists(StartupLnk)) File.Delete(StartupLnk);
+                    return;
+                }
+                if (TaskCreate(exe))
+                {
+                    if (File.Exists(StartupLnk)) File.Delete(StartupLnk);     // 两种都留着会重复启动
+                    return;
+                }
                 object link = new ShellLink();
                 try
                 {
@@ -2235,8 +2307,33 @@ namespace DeskDock
             _desk = new ClockForm();
             if (Settings.ClockOn) _desk.Apply();
             Program.Mark("tray + mode applied");
+            WaitShellThenHide();
 
             if (ShotDir != null) StartShot();
+        }
+
+        // 登录时启动可能比资源管理器还早，隐藏桌面图标/任务栏的那一步会落空；等它们出现后补做，并多补几次
+        private void WaitShellThenHide()
+        {
+            if (ShotDir != null || Native.ShellReady()) return;
+            System.Windows.Forms.Timer t = new System.Windows.Forms.Timer();
+            t.Interval = 400;
+            int ticks = 0, readyAt = -1;
+            t.Tick += delegate
+            {
+                ticks++;
+                if (Native.ShellReady())
+                {
+                    if (readyAt < 0) { readyAt = ticks; Program.Mark("shell appeared, hiding again"); }
+                    Native.SetDesktopIconsVisible(false);
+                    Native.SetTaskbarAutoHide(true);
+                    ApplyTaskbarMode();
+                    PlaceDock();
+                    if (ticks >= readyAt + 6) { t.Stop(); t.Dispose(); }
+                }
+                else if (ticks > 300) { t.Stop(); t.Dispose(); }
+            };
+            t.Start();
         }
 
         protected override void OnFormClosed(FormClosedEventArgs e)
