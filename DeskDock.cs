@@ -784,6 +784,7 @@ namespace DeskDock
         [DllImport("user32.dll")] public static extern bool RegisterHotKey(IntPtr h, int id, uint mod, uint vk);
         [DllImport("user32.dll")] public static extern bool UnregisterHotKey(IntPtr h, int id);
         [DllImport("imm32.dll")] private static extern IntPtr ImmGetDefaultIMEWnd(IntPtr h);
+        [DllImport("user32.dll")] private static extern IntPtr GetKeyboardLayout(uint tid);
 
         // 模拟组合键，例如 Win+A、Win+N
         public static void KeyChord(params byte[] keys)
@@ -798,6 +799,14 @@ namespace DeskDock
             try
             {
                 if (hwnd == IntPtr.Zero) return -1;
+                // 当前键盘布局不是中文（例如切到了英语键盘），直接显示英文
+                uint pid;
+                uint tid = GetWindowThreadProcessId(hwnd, out pid);
+                if (tid != 0)
+                {
+                    long hkl = GetKeyboardLayout(tid).ToInt64();
+                    if (hkl != 0 && (hkl & 0x3FF) != 0x04) return 0;
+                }
                 IntPtr ime = ImmGetDefaultIMEWnd(hwnd);
                 if (ime == IntPtr.Zero) return -1;
                 IntPtr res;
@@ -1132,6 +1141,13 @@ namespace DeskDock
         public static void ThumbHide(IntPtr th)
         {
             if (th != IntPtr.Zero) DwmUnregisterThumbnail(th);
+        }
+
+        // 只把（自动隐藏状态的）任务栏窗口放出来，不改成固定显示：给 Win+B 一个能落脚的地方
+        public static void TrayShowCollapsed()
+        {
+            IntPtr tw = FindWindow("Shell_TrayWnd", null);
+            if (tw != IntPtr.Zero) ShowWindow(tw, 8);   // SW_SHOWNA
         }
 
         // 把系统任务栏整个藏起来 / 按需请出来。呼出时临时改成“固定显示”（Windows 认的正规方式），收回时改回自动隐藏并隐藏窗口
@@ -2149,7 +2165,7 @@ namespace DeskDock
         private bool _firstFrame = true;
         private PreviewForm _pv;
         private bool _tbShown;
-        private bool _ovfOpen, _ovfSeen;
+        private bool _ovfOpen, _ovfSeen, _ovfTb;
         private int _ovfMoves;
         private long _ovfSince;
         private IntPtr _ovfPrev;
@@ -3201,6 +3217,7 @@ namespace DeskDock
             // 按需模式下没人叫它时，Explorer 一把它显示出来（鼠标碰底边、程序闪烁提醒等）就立刻压回去
             if (Settings.TaskbarOnDemand && !_tbShown)
             {
+                if (_ovfOpen) return;      // 正在打开/显示隐藏图标面板，任务栏得先留着
                 if (Native.TaskbarIsVisible()) Native.TaskbarVisible(false);
                 return;
             }
@@ -3230,21 +3247,31 @@ namespace DeskDock
             _ovfOpen = true;
             _ovfSeen = false;
             _ovfSince = _clock.ElapsedMilliseconds;
-            Program.Mark("overflow: fg before Win+B = " + Native.ForegroundClass());
-            Native.KeyChord(0x5B, 0x42);
-            System.Windows.Forms.Timer t = new System.Windows.Forms.Timer();
-            t.Interval = 320;
-            t.Tick += delegate
+            // 按需模式下任务栏窗口被整个藏起来了，Win+B 找不到托盘，按键会漏给别的程序（比如 Game Bar）。先把它放出来
+            _ovfTb = Settings.TaskbarOnDemand && !_tbShown && !Native.TaskbarIsVisible();
+            if (_ovfTb) Native.TrayShowCollapsed();
+            System.Windows.Forms.Timer t0 = new System.Windows.Forms.Timer();
+            t0.Interval = _ovfTb ? 150 : 1;
+            t0.Tick += delegate
             {
-                t.Stop(); t.Dispose();
+                t0.Stop(); t0.Dispose();
+                Program.Mark("overflow: fg before Win+B = " + Native.ForegroundClass() + " trayShown=" + _ovfTb);
+                Native.KeyChord(0x5B, 0x42);
+                System.Windows.Forms.Timer t = new System.Windows.Forms.Timer();
+                t.Interval = 320;
+                t.Tick += delegate
+                {
+                    t.Stop(); t.Dispose();
                 Program.Mark("overflow: fg before Enter = " + Native.ForegroundClass());
                 Native.KeyChord(0x0D);
                 System.Windows.Forms.Timer t2 = new System.Windows.Forms.Timer();
                 t2.Interval = 500;
                 t2.Tick += delegate { t2.Stop(); t2.Dispose(); Program.Mark("overflow: after Enter fg=" + Native.ForegroundClass() + " open=" + Native.OverflowOpen()); Program.Flush(); };
                 t2.Start();
+                };
+                t.Start();
             };
-            t.Start();
+            t0.Start();
         }
 
         // 面板关掉后，把焦点还给原来的窗口（否则焦点会留在看不见的任务栏上）
@@ -3262,6 +3289,7 @@ namespace DeskDock
             _ovfSeen = false;
             Program.Mark("overflow closed: fg=" + Native.ForegroundClass() + " prev=" + _ovfPrev);
             if (_ovfPrev != IntPtr.Zero && Native.ForegroundClass() == "Shell_TrayWnd") Native.Activate(_ovfPrev);
+            if (_ovfTb) { _ovfTb = false; if (Settings.TaskbarOnDemand && !_tbShown) Native.TaskbarVisible(false); }
             Program.Flush();
         }
 
